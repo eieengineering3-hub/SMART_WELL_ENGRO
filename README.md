@@ -18,6 +18,3 @@ For USB enabled targets (ESP32-S2, ESP32-S3, or ESP32-P4), it is possible to con
 USB example uses Quactel BG96 modem device. BG96 needs a positive pulse on its PWK pin to boot-up.
 
 This example supports USB modem hot-plugging and reconnection.
-=======
-# SMART_WELL_ENGRO
->>>>>>> d3d555910887f4da2a18b2b6d41e203093134012

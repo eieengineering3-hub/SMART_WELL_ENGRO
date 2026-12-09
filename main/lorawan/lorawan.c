@@ -34,6 +34,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 
@@ -62,7 +63,7 @@ static const char *TAG_LORA = "LoRaWAN";
 /* ══════════════════════════════════════════════════════════════
  *  OTAA / ABP CREDENTIALS
  * ══════════════════════════════════════════════════════════════ */
-#define LORAWAN_USE_OTAA 1
+#define LORAWAN_DEFAULT_USE_OTAA 1
 
 static uint32_t LoRaDevAddr = 0x00718BD6;
 
@@ -80,13 +81,195 @@ static uint8_t LoRaDevEui[] = {
     0x8a,0xd7,0x9a,0xf0,0x72,0x54,0xc6,0xc6
 };
 
-#if LORAWAN_USE_OTAA
 static uint8_t LoRaJoinEui[] = {0x70, 0xB3, 0xD5, 0x7E, 0xD0, 0x05, 0xB1, 0x23};
 static uint8_t LoRaAppKey[] = {
     0xd6, 0x3b, 0x80, 0x83, 0x6e, 0x99, 0x81, 0xd3,
     0xb9, 0xb6, 0x09, 0x67, 0xca, 0x1d, 0xd4, 0x2d
 };
+
+#define LORAWAN_CFG_MAGIC             0x4C574346UL
+#define LORAWAN_CFG_VERSION           1U
+#define LORAWAN_RX2_FREQUENCY_HZ      923200000U
+#define LORAWAN_LEGACY_RX2_FREQUENCY_HZ 923300000U
+#define LORAWAN_HEALTH_MAGIC          0x4C57484CUL
+#define LORAWAN_HEALTH_VERSION        1U
+#define LORAWAN_CFG_NAMESPACE         "lora_cfg"
+#define LORAWAN_CFG_ACTIVE_KEY        "active"
+#define LORAWAN_CFG_PENDING_KEY       "pending"
+#define LORAWAN_CFG_PENDING_FLAG_KEY  "pending_set"
+#define LORAWAN_CFG_CREDENTIALS_KEY   "credentials"
+#define LORAWAN_CFG_PENDING_CREDENTIALS_KEY "cred_pending"
+#define LORAWAN_HEALTH_KEY            "health"
+#define LORAWAN_PROVISIONING_PORT     3U
+#define LORAWAN_PROVISIONING_VERSION  1U
+#define LORAWAN_HEARTBEAT_INTERVAL_MS (60UL * 60UL * 1000UL)
+#define LORAWAN_HEARTBEAT_TIMEOUT_MS  (2UL * 60UL * 1000UL)
+#define LORAWAN_HEARTBEAT_RETRY_MS    (5UL * 60UL * 1000UL)
+#define LORAWAN_HEARTBEAT_MAX_RETRIES 5U
+#define LORAWAN_UPLINK_FAILURE_MS     (30UL * 60UL * 1000UL)
+#define LORAWAN_MIN_UPLINK_INTERVAL_MS (60UL * 1000UL)
+#define LORAWAN_RESET_STATUS_TIMEOUT_MS (30UL * 1000UL)
+#define LORAWAN_MAX_UPLINK_INTERVAL_MS (24UL * 60UL * 60UL * 1000UL)
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t use_otaa;
+    uint8_t adr_enabled;
+    uint8_t datarate;
+    uint8_t diagnostics_enabled;
+    uint16_t reserved;
+    uint32_t uplink_interval_ms;
+    uint32_t diagnostics_interval_ms;
+    uint32_t uplink_frequencies[3];
+    uint32_t rx2_frequency;
+    uint8_t rx2_datarate;
+    uint8_t reserved_tail[3];
+} lorawan_runtime_config_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t boot_count;
+    uint32_t recovery_reset_count;
+    uint32_t failed_confirmed_uplinks;
+    uint32_t last_failure_duration_ms;
+    uint32_t last_reset_reason;
+    uint8_t report_pending;
+    uint8_t reserved_tail[3];
+} lorawan_health_state_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t dev_addr;
+    uint8_t dev_eui[8];
+    uint8_t join_eui[8];
+    uint8_t app_key[16];
+    uint8_t nwk_s_key[16];
+    uint8_t app_s_key[16];
+} lorawan_credentials_t;
+
+#if defined(CONFIG_NVS_ENCRYPTION) && CONFIG_NVS_ENCRYPTION
+#define LORAWAN_CREDENTIAL_STORAGE_ENABLED 1
+#else
+#define LORAWAN_CREDENTIAL_STORAGE_ENABLED 0
 #endif
+
+typedef enum {
+    LORAWAN_TX_NORMAL = 0,
+    LORAWAN_TX_HEARTBEAT,
+    LORAWAN_TX_DIAGNOSTIC,
+    LORAWAN_TX_RESET_STATUS
+} lorawan_tx_kind_t;
+
+typedef enum {
+    LORAWAN_RESET_IDLE = 0,
+    LORAWAN_RESET_PREPARE,
+    LORAWAN_RESET_EXECUTE
+} lorawan_reset_phase_t;
+
+static lorawan_runtime_config_t g_lorawan_config;
+static lorawan_runtime_config_t g_staged_config;
+static lorawan_credentials_t g_lorawan_credentials;
+static lorawan_credentials_t g_staged_credentials;
+static lorawan_health_state_t g_health_state;
+static uint16_t g_config_transaction_id;
+static bool g_config_transaction_open;
+static bool g_config_pending_boot;
+static bool g_config_pending_confirm;
+static bool g_config_waiting_reboot;
+static bool g_staged_credentials_changed;
+static bool g_pending_credentials_changed;
+static uint8_t g_config_join_failures;
+static uint32_t g_last_diagnostics_uplink_ms;
+static uint32_t g_diagnostics_retry_ms;
+static uint8_t g_diagnostic_part = 1;
+static uint32_t g_last_heartbeat_ms;
+static uint32_t g_heartbeat_retry_ms;
+static uint16_t g_heartbeat_sequence;
+static uint8_t g_heartbeat_retries;
+static bool g_heartbeat_waiting;
+static bool g_heartbeat_due;
+static bool g_diagnostics_due;
+static bool g_uplink_failure_active;
+static uint32_t g_uplink_failure_started_ms;
+static volatile lorawan_tx_kind_t g_current_tx_kind = LORAWAN_TX_NORMAL;
+static volatile bool g_current_tx_confirmed;
+static bool g_tx_stuck_reported;
+static volatile bool g_reboot_after_tx_ack;
+static volatile bool g_recovery_reset_requested;
+static volatile lorawan_reset_phase_t g_reset_phase;
+static uint32_t g_reset_status_retry_ms;
+static uint32_t g_reset_status_deadline_ms;
+static uint32_t g_reset_execute_at_ms;
+static uint32_t g_device_boot_count;
+static esp_reset_reason_t g_boot_reset_reason;
+static uint16_t g_reset_command_transaction_id;
+static uint8_t g_reset_reason_code;
+static bool g_motor_reset_prepared;
+static bool g_boot_recovery_pending;
+static bool g_diagnostic_report_pending;
+
+static const uint32_t LORAWAN_ALLOWED_CHANNELS[3] = {
+    923500000U, 923400000U, 923200000U
+};
+
+static void lorawan_config_set_defaults(lorawan_runtime_config_t *config) {
+    memset(config, 0, sizeof(*config));
+    config->magic = LORAWAN_CFG_MAGIC;
+    config->version = LORAWAN_CFG_VERSION;
+    config->use_otaa = LORAWAN_DEFAULT_USE_OTAA;
+    config->adr_enabled = 1;
+    config->datarate = DR_5;
+    config->uplink_interval_ms = LORAWAN_UPLINK_INTERVAL_MS;
+    config->diagnostics_interval_ms = LORAWAN_HEARTBEAT_INTERVAL_MS;
+    memcpy(config->uplink_frequencies, LORAWAN_ALLOWED_CHANNELS,
+           sizeof(config->uplink_frequencies));
+    config->rx2_frequency = LORAWAN_RX2_FREQUENCY_HZ;
+    config->rx2_datarate = DR_2;
+}
+
+static bool lorawan_config_is_valid(const lorawan_runtime_config_t *config) {
+    if (config->magic != LORAWAN_CFG_MAGIC ||
+        config->version != LORAWAN_CFG_VERSION ||
+        config->use_otaa > 1 ||
+        config->adr_enabled > 1 ||
+        config->diagnostics_enabled > 1 ||
+        config->datarate > DR_5 ||
+        config->rx2_datarate != DR_2 ||
+        (config->rx2_frequency != LORAWAN_RX2_FREQUENCY_HZ &&
+         config->rx2_frequency != LORAWAN_LEGACY_RX2_FREQUENCY_HZ) ||
+        config->uplink_interval_ms < LORAWAN_MIN_UPLINK_INTERVAL_MS ||
+        config->uplink_interval_ms > LORAWAN_MAX_UPLINK_INTERVAL_MS ||
+        config->diagnostics_interval_ms < LORAWAN_MIN_UPLINK_INTERVAL_MS ||
+        config->diagnostics_interval_ms > LORAWAN_MAX_UPLINK_INTERVAL_MS) {
+        return false;
+    }
+    if (config->uplink_frequencies[0] != LORAWAN_ALLOWED_CHANNELS[0] ||
+        config->uplink_frequencies[1] != LORAWAN_ALLOWED_CHANNELS[1]) {
+        return false;
+    }
+
+    for (size_t i = 0; i < 3; i++) {
+        bool allowed = false;
+        for (size_t j = 0; j < 3; j++) {
+            if (config->uplink_frequencies[i] == LORAWAN_ALLOWED_CHANNELS[j]) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return false;
+        for (size_t j = i + 1; j < 3; j++) {
+            if (config->uplink_frequencies[i] == config->uplink_frequencies[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 /* ══════════════════════════════════════════════════════════════
  *  APPLICATION STATE
  * ══════════════════════════════════════════════════════════════ */
@@ -379,7 +562,6 @@ void lorawan_force_immediate_telemetry_n(uint8_t count) {
  *  NVS FRAME COUNTER PERSISTENCE
  * ══════════════════════════════════════════════════════════════ */
 
-#if !LORAWAN_USE_OTAA
 static uint32_t lorawan_load_frame_counter(const char *key, uint32_t default_value) {
     nvs_handle_t h;
     uint32_t val = default_value;
@@ -413,9 +595,7 @@ static void lorawan_save_frame_counter(const char *key, uint32_t value) {
     if (err != ESP_OK)
         ESP_LOGE(TAG_LORA, "Failed to save frame counter '%s': %d", key, (int)err);
 }
-#endif
 
-#if LORAWAN_USE_OTAA
 #define LORAWAN_NVS_DEV_NONCE                    "dev_nonce"
 /* ChirpStack has already reported DevNonce 1 as used for this device. */
 #define LORAWAN_DEV_NONCE_LAST_USED_INITIAL      1U
@@ -469,7 +649,6 @@ static bool lorawan_reserve_dev_nonce(void) {
     ESP_LOGI(TAG_LORA, "Reserved OTAA DevNonce %u", (unsigned int)reserved);
     return true;
 }
-#endif
 
 /* ══════════════════════════════════════════════════════════════
  *  UTILITY
@@ -477,6 +656,357 @@ static bool lorawan_reserve_dev_nonce(void) {
 
 static uint32_t lorawan_get_current_time_ms(void) {
     return xTaskGetTickCount() * portTICK_PERIOD_MS;
+}
+
+static void lorawan_credentials_set_defaults(lorawan_credentials_t *credentials) {
+    memset(credentials, 0, sizeof(*credentials));
+    credentials->magic = LORAWAN_CFG_MAGIC;
+    credentials->version = LORAWAN_CFG_VERSION;
+    credentials->dev_addr = LoRaDevAddr;
+    memcpy(credentials->dev_eui, LoRaDevEui, sizeof(credentials->dev_eui));
+    memcpy(credentials->join_eui, LoRaJoinEui, sizeof(credentials->join_eui));
+    memcpy(credentials->app_key, LoRaAppKey, sizeof(credentials->app_key));
+    memcpy(credentials->nwk_s_key, LoRaNwkSKey, sizeof(credentials->nwk_s_key));
+    memcpy(credentials->app_s_key, LoRaAppSKey, sizeof(credentials->app_s_key));
+}
+
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+static bool lorawan_credentials_are_valid(const lorawan_credentials_t *credentials) {
+    if (credentials->magic != LORAWAN_CFG_MAGIC ||
+        credentials->version != LORAWAN_CFG_VERSION ||
+        credentials->dev_addr == 0) {
+        return false;
+    }
+
+    uint8_t dev_eui_or = 0;
+    uint8_t join_eui_or = 0;
+    uint8_t app_key_or = 0;
+    uint8_t nwk_key_or = 0;
+    uint8_t app_s_key_or = 0;
+    for (size_t i = 0; i < 8; i++) {
+        dev_eui_or |= credentials->dev_eui[i];
+        join_eui_or |= credentials->join_eui[i];
+    }
+    for (size_t i = 0; i < 16; i++) {
+        app_key_or |= credentials->app_key[i];
+        nwk_key_or |= credentials->nwk_s_key[i];
+        app_s_key_or |= credentials->app_s_key[i];
+    }
+    return dev_eui_or != 0 && join_eui_or != 0 && app_key_or != 0 &&
+           nwk_key_or != 0 && app_s_key_or != 0;
+}
+#endif
+
+static void lorawan_credentials_apply(const lorawan_credentials_t *credentials) {
+    LoRaDevAddr = credentials->dev_addr;
+    memcpy(LoRaDevEui, credentials->dev_eui, sizeof(LoRaDevEui));
+    memcpy(LoRaJoinEui, credentials->join_eui, sizeof(LoRaJoinEui));
+    memcpy(LoRaAppKey, credentials->app_key, sizeof(LoRaAppKey));
+    memcpy(LoRaNwkSKey, credentials->nwk_s_key, sizeof(LoRaNwkSKey));
+    memcpy(LoRaAppSKey, credentials->app_s_key, sizeof(LoRaAppSKey));
+}
+
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+static bool lorawan_credentials_read_blob(nvs_handle_t handle, const char *key,
+                                          lorawan_credentials_t *credentials,
+                                          bool *found) {
+    *found = false;
+    size_t size = sizeof(*credentials);
+    esp_err_t err = nvs_get_blob(handle, key, credentials, &size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to read credential record '%s': %d",
+                 key, (int)err);
+        return false;
+    }
+    *found = true;
+    if (size != sizeof(*credentials) ||
+        !lorawan_credentials_are_valid(credentials)) {
+        ESP_LOGE(TAG_LORA, "Stored credential record '%s' is invalid", key);
+        return false;
+    }
+    return true;
+}
+#endif
+
+static bool lorawan_config_read_blob(nvs_handle_t handle, const char *key,
+                                     lorawan_runtime_config_t *config,
+                                     bool *found) {
+    *found = false;
+    size_t size = sizeof(*config);
+    esp_err_t err = nvs_get_blob(handle, key, config, &size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to read LoRaWAN configuration '%s': %d",
+                 key, (int)err);
+        return false;
+    }
+    *found = true;
+    if (size != sizeof(*config) ||
+        !lorawan_config_is_valid(config)) {
+        ESP_LOGE(TAG_LORA, "Stored LoRaWAN configuration '%s' is invalid", key);
+        return false;
+    }
+    if (config->rx2_frequency == LORAWAN_LEGACY_RX2_FREQUENCY_HZ) {
+        config->rx2_frequency = LORAWAN_RX2_FREQUENCY_HZ;
+        ESP_LOGI(TAG_LORA, "Migrated stored RX2 frequency to 923.2 MHz");
+    }
+    return true;
+}
+
+static void lorawan_credentials_apply(const lorawan_credentials_t *credentials);
+
+static bool lorawan_config_load(void) {
+    lorawan_config_set_defaults(&g_lorawan_config);
+    lorawan_credentials_set_defaults(&g_lorawan_credentials);
+    g_config_pending_boot = false;
+    g_config_pending_confirm = false;
+    g_config_waiting_reboot = false;
+    g_pending_credentials_changed = false;
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGI(TAG_LORA, "No persisted LoRaWAN configuration; using firmware defaults");
+        return true;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to open LoRaWAN config NVS: %d", (int)err);
+        return false;
+    }
+
+    lorawan_runtime_config_t stored;
+    bool found = false;
+    if (!lorawan_config_read_blob(handle, LORAWAN_CFG_ACTIVE_KEY, &stored,
+                                  &found)) {
+        nvs_close(handle);
+        return false;
+    }
+    if (found) g_lorawan_config = stored;
+
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+    lorawan_credentials_t stored_credentials;
+    if (!lorawan_credentials_read_blob(handle, LORAWAN_CFG_CREDENTIALS_KEY,
+                                       &stored_credentials, &found)) {
+        nvs_close(handle);
+        return false;
+    }
+    if (found) {
+        g_lorawan_credentials = stored_credentials;
+    }
+#endif
+
+    uint8_t pending = 0;
+    err = nvs_get_u8(handle, LORAWAN_CFG_PENDING_FLAG_KEY, &pending);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(handle);
+        ESP_LOGE(TAG_LORA, "Failed to read pending LoRaWAN config flag: %d", (int)err);
+        return false;
+    }
+    if (pending == 1) {
+        if (!lorawan_config_read_blob(handle, LORAWAN_CFG_PENDING_KEY, &stored,
+                                      &found)) {
+            nvs_close(handle);
+            return false;
+        }
+        if (found) {
+            g_lorawan_config = stored;
+            g_config_pending_boot = true;
+            g_config_pending_confirm = true;
+            g_config_waiting_reboot = true;
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+            if (!lorawan_credentials_read_blob(handle,
+                    LORAWAN_CFG_PENDING_CREDENTIALS_KEY, &stored_credentials,
+                    &found)) {
+                nvs_close(handle);
+                return false;
+            }
+            if (found) {
+                g_lorawan_credentials = stored_credentials;
+                g_pending_credentials_changed = true;
+            }
+#endif
+            ESP_LOGW(TAG_LORA, "Applying staged LoRaWAN configuration for this boot");
+        } else {
+            ESP_LOGE(TAG_LORA, "Pending LoRaWAN config is invalid; refusing to apply it");
+            nvs_close(handle);
+            return false;
+        }
+    } else if (pending > 1) {
+        nvs_close(handle);
+        ESP_LOGE(TAG_LORA, "Pending LoRaWAN config flag has invalid value");
+        return false;
+    }
+    nvs_close(handle);
+    lorawan_credentials_apply(&g_lorawan_credentials);
+    return true;
+}
+
+static bool lorawan_health_store(void) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, LORAWAN_HEALTH_KEY, &g_health_state,
+                           sizeof(g_health_state));
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to persist LoRaWAN health state: %d", (int)err);
+        return false;
+    }
+    return true;
+}
+
+static bool lorawan_health_load_and_count_boot(void) {
+    memset(&g_health_state, 0, sizeof(g_health_state));
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        g_health_state.magic = LORAWAN_HEALTH_MAGIC;
+        g_health_state.version = LORAWAN_HEALTH_VERSION;
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to open LoRaWAN health state: %d", (int)err);
+        return false;
+    } else {
+        size_t size = sizeof(g_health_state);
+        err = nvs_get_blob(handle, LORAWAN_HEALTH_KEY, &g_health_state, &size);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            memset(&g_health_state, 0, sizeof(g_health_state));
+            g_health_state.magic = LORAWAN_HEALTH_MAGIC;
+            g_health_state.version = LORAWAN_HEALTH_VERSION;
+        } else if (err != ESP_OK || size != sizeof(g_health_state) ||
+                   g_health_state.magic != LORAWAN_HEALTH_MAGIC ||
+                   g_health_state.version != LORAWAN_HEALTH_VERSION) {
+            nvs_close(handle);
+            ESP_LOGE(TAG_LORA, "Persisted LoRaWAN health state is invalid");
+            return false;
+        }
+        nvs_close(handle);
+    }
+
+    g_health_state.boot_count++;
+    g_device_boot_count = g_health_state.boot_count;
+    g_diagnostic_report_pending = g_health_state.report_pending != 0;
+    g_diagnostics_due = g_diagnostic_report_pending;
+    return lorawan_health_store();
+}
+
+static bool lorawan_config_promote_pending(void) {
+    if (!g_config_pending_confirm) return true;
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, LORAWAN_CFG_ACTIVE_KEY, &g_lorawan_config,
+                           sizeof(g_lorawan_config));
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+        if (err == ESP_OK && g_pending_credentials_changed) {
+            err = nvs_set_blob(handle, LORAWAN_CFG_CREDENTIALS_KEY,
+                               &g_lorawan_credentials, sizeof(g_lorawan_credentials));
+        }
+        if (err == ESP_OK && g_pending_credentials_changed) {
+            esp_err_t erase_err = nvs_erase_key(handle,
+                                                LORAWAN_CFG_PENDING_CREDENTIALS_KEY);
+            if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND)
+                err = erase_err;
+        }
+#endif
+        if (err == ESP_OK) {
+            esp_err_t erase_err = nvs_erase_key(handle, LORAWAN_CFG_PENDING_KEY);
+            if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND)
+                err = erase_err;
+        }
+        if (err == ESP_OK) {
+            esp_err_t erase_err = nvs_erase_key(handle, LORAWAN_CFG_PENDING_FLAG_KEY);
+            if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND)
+                err = erase_err;
+        }
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to promote staged LoRaWAN config: %d", (int)err);
+        return false;
+    }
+
+    g_config_pending_boot = false;
+    g_config_pending_confirm = false;
+    g_config_waiting_reboot = false;
+    g_pending_credentials_changed = false;
+    ESP_LOGI(TAG_LORA, "Staged LoRaWAN config is now active");
+    return true;
+}
+
+static bool lorawan_config_rollback_pending(void) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to open LoRaWAN config for rollback: %d", (int)err);
+        return false;
+    }
+
+    lorawan_runtime_config_t previous;
+    bool have_previous = false;
+    if (!lorawan_config_read_blob(handle, LORAWAN_CFG_ACTIVE_KEY, &previous,
+                                  &have_previous)) {
+        nvs_close(handle);
+        return false;
+    }
+    if (have_previous) {
+        g_lorawan_config = previous;
+    } else {
+        lorawan_config_set_defaults(&g_lorawan_config);
+    }
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+    lorawan_credentials_t previous_credentials;
+    bool have_previous_credentials = false;
+    if (!lorawan_credentials_read_blob(handle, LORAWAN_CFG_CREDENTIALS_KEY,
+                                       &previous_credentials,
+                                       &have_previous_credentials)) {
+        nvs_close(handle);
+        return false;
+    }
+    if (have_previous_credentials) {
+        g_lorawan_credentials = previous_credentials;
+        lorawan_credentials_apply(&g_lorawan_credentials);
+    } else {
+        lorawan_credentials_set_defaults(&g_lorawan_credentials);
+        lorawan_credentials_apply(&g_lorawan_credentials);
+    }
+    esp_err_t credential_erase_err =
+        nvs_erase_key(handle, LORAWAN_CFG_PENDING_CREDENTIALS_KEY);
+    if (credential_erase_err != ESP_OK &&
+        credential_erase_err != ESP_ERR_NVS_NOT_FOUND) {
+        err = credential_erase_err;
+    }
+#endif
+    if (err == ESP_OK) {
+        err = nvs_erase_key(handle, LORAWAN_CFG_PENDING_KEY);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    }
+    if (err == ESP_OK) {
+        esp_err_t erase_err = nvs_erase_key(handle, LORAWAN_CFG_PENDING_FLAG_KEY);
+        if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND)
+            err = erase_err;
+    }
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to clear staged LoRaWAN config: %d", (int)err);
+        return false;
+    }
+
+    g_config_pending_boot = false;
+    g_config_pending_confirm = false;
+    g_config_waiting_reboot = false;
+    g_config_join_failures = 0;
+    g_pending_credentials_changed = false;
+    g_staged_credentials_changed = false;
+    g_reset_reason_code = 4;
+    g_recovery_reset_requested = true;
+    ESP_LOGE(TAG_LORA, "Staged configuration failed to join; rolling back on reboot");
+    return true;
 }
 
 static const char* lorawan_status_to_string(LoRaMacStatus_t s) {
@@ -521,6 +1051,340 @@ static const char* lorawan_event_status_to_string(LoRaMacEventInfoStatus_t statu
     }
 }
 
+enum {
+    PROVISION_BEGIN = 0x01,
+    PROVISION_SET_PARAMETER = 0x02,
+    PROVISION_COMMIT = 0x03,
+    PROVISION_ABORT = 0x04,
+    PROVISION_REBOOT = 0x05,
+    PROVISION_HEARTBEAT_ACK = 0x06,
+    PROVISION_REQUEST_STATUS = 0x07
+};
+
+enum {
+    PARAM_ACTIVATION_MODE = 0x01,
+    PARAM_ADR_ENABLED = 0x02,
+    PARAM_DATARATE = 0x03,
+    PARAM_UPLINK_INTERVAL = 0x10,
+    PARAM_DIAGNOSTICS_ENABLED = 0x11,
+    PARAM_DIAGNOSTICS_INTERVAL = 0x12,
+    PARAM_UPLINK_CHANNELS = 0x20,
+    PARAM_RX2_CONFIGURATION = 0x21,
+    PARAM_DEV_EUI = 0x30,
+    PARAM_JOIN_EUI = 0x31,
+    PARAM_APP_KEY = 0x32,
+    PARAM_DEV_ADDR = 0x33,
+    PARAM_NWK_S_KEY = 0x34,
+    PARAM_APP_S_KEY = 0x35
+};
+
+enum {
+    PROVISION_RESULT_OK = 0,
+    PROVISION_RESULT_BAD_FRAME = 1,
+    PROVISION_RESULT_BAD_TRANSACTION = 2,
+    PROVISION_RESULT_INVALID_VALUE = 3,
+    PROVISION_RESULT_SECURE_STORAGE_REQUIRED = 4,
+    PROVISION_RESULT_STORAGE_ERROR = 5,
+    PROVISION_RESULT_REBOOT_REQUIRED = 6
+};
+
+static void lorawan_queue_provisioning_result(uint8_t opcode, uint16_t transaction_id,
+                                               uint8_t parameter_id, uint8_t result) {
+    char payload[112];
+    snprintf(payload, sizeof(payload),
+             "{\"cfgVersion\":1,\"cfgCmd\":%u,\"cfgTxn\":%u,\"cfgParam\":%u,\"cfgResult\":%u}",
+             opcode, transaction_id, parameter_id, result);
+    lorawan_queue_cmd_response_with_sends(payload, 1);
+}
+
+static uint32_t lorawan_read_u32_le(const uint8_t *bytes) {
+    return (uint32_t)bytes[0] |
+           ((uint32_t)bytes[1] << 8) |
+           ((uint32_t)bytes[2] << 16) |
+           ((uint32_t)bytes[3] << 24);
+}
+
+static bool lorawan_config_radio_changed(const lorawan_runtime_config_t *left,
+                                         const lorawan_runtime_config_t *right) {
+    return left->use_otaa != right->use_otaa ||
+           left->adr_enabled != right->adr_enabled ||
+           left->datarate != right->datarate ||
+           left->rx2_frequency != right->rx2_frequency ||
+           left->rx2_datarate != right->rx2_datarate ||
+           memcmp(left->uplink_frequencies, right->uplink_frequencies,
+                  sizeof(left->uplink_frequencies)) != 0;
+}
+
+static bool lorawan_config_commit_staged(void) {
+    if (!g_config_transaction_open ||
+        !lorawan_config_is_valid(&g_staged_config)) {
+        return false;
+    }
+
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+    if (g_staged_credentials_changed &&
+        !lorawan_credentials_are_valid(&g_staged_credentials)) {
+        return false;
+    }
+#else
+    if (g_staged_credentials_changed) return false;
+#endif
+
+    if (g_config_waiting_reboot) return false;
+
+    bool radio_changed = lorawan_config_radio_changed(&g_lorawan_config,
+                                                      &g_staged_config) ||
+                         g_staged_credentials_changed;
+    lorawan_runtime_config_t active_config = g_staged_config;
+    if (radio_changed) {
+        active_config.use_otaa = g_lorawan_config.use_otaa;
+        active_config.adr_enabled = g_lorawan_config.adr_enabled;
+        active_config.datarate = g_lorawan_config.datarate;
+        memcpy(active_config.uplink_frequencies,
+               g_lorawan_config.uplink_frequencies,
+               sizeof(active_config.uplink_frequencies));
+        active_config.rx2_frequency = g_lorawan_config.rx2_frequency;
+        active_config.rx2_datarate = g_lorawan_config.rx2_datarate;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, LORAWAN_CFG_ACTIVE_KEY,
+                           &active_config, sizeof(active_config));
+        if (err == ESP_OK && radio_changed) {
+            err = nvs_set_blob(handle, LORAWAN_CFG_PENDING_KEY,
+                               &g_staged_config, sizeof(g_staged_config));
+        }
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+        if (err == ESP_OK && radio_changed && g_staged_credentials_changed) {
+            err = nvs_set_blob(handle, LORAWAN_CFG_PENDING_CREDENTIALS_KEY,
+                               &g_staged_credentials, sizeof(g_staged_credentials));
+        }
+#endif
+        if (err == ESP_OK && radio_changed) {
+            err = nvs_set_u8(handle, LORAWAN_CFG_PENDING_FLAG_KEY, 1);
+        }
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to commit LoRaWAN configuration: %d", (int)err);
+        return false;
+    }
+
+    g_lorawan_config = active_config;
+    g_config_waiting_reboot = radio_changed;
+    if (radio_changed)
+        g_pending_credentials_changed = g_staged_credentials_changed;
+    g_last_diagnostics_uplink_ms = 0;
+    g_config_transaction_open = false;
+    g_staged_credentials_changed = false;
+    ESP_LOGI(TAG_LORA, "LoRaWAN configuration committed; reboot required=%s",
+             radio_changed ? "yes" : "no");
+    return true;
+}
+
+static uint8_t lorawan_config_set_parameter(uint8_t parameter_id,
+                                           const uint8_t *value, uint8_t length) {
+    if (!g_config_transaction_open) return PROVISION_RESULT_BAD_TRANSACTION;
+
+    switch (parameter_id) {
+    case PARAM_ACTIVATION_MODE:
+        if (length != 1 || value[0] > 1) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.use_otaa = value[0];
+        break;
+    case PARAM_ADR_ENABLED:
+        if (length != 1 || value[0] > 1) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.adr_enabled = value[0];
+        break;
+    case PARAM_DATARATE:
+        if (length != 1 || value[0] > DR_5) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.datarate = value[0];
+        break;
+    case PARAM_UPLINK_INTERVAL: {
+        if (length != 4) return PROVISION_RESULT_INVALID_VALUE;
+        uint32_t seconds = lorawan_read_u32_le(value);
+        if (seconds < 60 || seconds > 86400) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.uplink_interval_ms = seconds * 1000U;
+        break;
+    }
+    case PARAM_DIAGNOSTICS_ENABLED:
+        if (length != 1 || value[0] > 1) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.diagnostics_enabled = value[0];
+        break;
+    case PARAM_DIAGNOSTICS_INTERVAL: {
+        if (length != 4) return PROVISION_RESULT_INVALID_VALUE;
+        uint32_t seconds = lorawan_read_u32_le(value);
+        if (seconds < 60 || seconds > 86400) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.diagnostics_interval_ms = seconds * 1000U;
+        break;
+    }
+    case PARAM_UPLINK_CHANNELS:
+        if (length != sizeof(g_staged_config.uplink_frequencies))
+            return PROVISION_RESULT_INVALID_VALUE;
+        for (size_t i = 0; i < 3; i++)
+            g_staged_config.uplink_frequencies[i] = lorawan_read_u32_le(value + i * 4);
+        break;
+    case PARAM_RX2_CONFIGURATION:
+        if (length != 5) return PROVISION_RESULT_INVALID_VALUE;
+        g_staged_config.rx2_frequency = lorawan_read_u32_le(value);
+        g_staged_config.rx2_datarate = value[4];
+        if (g_staged_config.rx2_frequency != LORAWAN_RX2_FREQUENCY_HZ ||
+            g_staged_config.rx2_datarate != DR_2) {
+            return PROVISION_RESULT_INVALID_VALUE;
+        }
+        break;
+    case PARAM_DEV_EUI:
+    case PARAM_JOIN_EUI:
+    case PARAM_APP_KEY:
+    case PARAM_DEV_ADDR:
+    case PARAM_NWK_S_KEY:
+    case PARAM_APP_S_KEY:
+#if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+        if ((parameter_id == PARAM_DEV_EUI || parameter_id == PARAM_JOIN_EUI) &&
+            length == 8) {
+            uint8_t *target = (parameter_id == PARAM_DEV_EUI)
+                ? g_staged_credentials.dev_eui : g_staged_credentials.join_eui;
+            memcpy(target, value, 8);
+        } else if ((parameter_id == PARAM_APP_KEY ||
+                    parameter_id == PARAM_NWK_S_KEY ||
+                    parameter_id == PARAM_APP_S_KEY) && length == 16) {
+            uint8_t *target = parameter_id == PARAM_APP_KEY
+                ? g_staged_credentials.app_key
+                : parameter_id == PARAM_NWK_S_KEY
+                    ? g_staged_credentials.nwk_s_key
+                    : g_staged_credentials.app_s_key;
+            memcpy(target, value, 16);
+        } else if (parameter_id == PARAM_DEV_ADDR && length == 4) {
+            g_staged_credentials.dev_addr = lorawan_read_u32_le(value);
+        } else {
+            return PROVISION_RESULT_INVALID_VALUE;
+        }
+        g_staged_credentials_changed = true;
+        break;
+#else
+        (void)value;
+        (void)length;
+        return PROVISION_RESULT_SECURE_STORAGE_REQUIRED;
+#endif
+    default:
+        return PROVISION_RESULT_INVALID_VALUE;
+    }
+    return PROVISION_RESULT_OK;
+}
+
+static void lorawan_handle_provisioning_downlink(const uint8_t *buffer,
+                                                 uint8_t size) {
+    if (size < 4 || buffer[0] != LORAWAN_PROVISIONING_VERSION) {
+        lorawan_queue_provisioning_result(0, 0, 0, PROVISION_RESULT_BAD_FRAME);
+        return;
+    }
+
+    uint8_t opcode = buffer[1];
+    uint16_t transaction_id = ((uint16_t)buffer[2] << 8) | buffer[3];
+    uint8_t parameter_id = (size > 4) ? buffer[4] : 0;
+    uint8_t result = PROVISION_RESULT_BAD_FRAME;
+
+    switch (opcode) {
+    case PROVISION_BEGIN:
+        if (size != 4 || g_config_transaction_open || g_config_waiting_reboot) {
+            result = PROVISION_RESULT_BAD_TRANSACTION;
+            break;
+        }
+        g_staged_config = g_lorawan_config;
+        g_staged_credentials = g_lorawan_credentials;
+        g_staged_credentials_changed = false;
+        g_config_transaction_id = transaction_id;
+        g_config_transaction_open = true;
+        result = PROVISION_RESULT_OK;
+        break;
+
+    case PROVISION_SET_PARAMETER:
+        if (size < 6 || !g_config_transaction_open ||
+            transaction_id != g_config_transaction_id ||
+            (uint16_t)(6U + buffer[5]) != size) {
+            result = PROVISION_RESULT_BAD_TRANSACTION;
+            break;
+        }
+        parameter_id = buffer[4];
+        result = lorawan_config_set_parameter(parameter_id, buffer + 6, buffer[5]);
+        break;
+
+    case PROVISION_COMMIT:
+        if (size != 4 || !g_config_transaction_open ||
+            transaction_id != g_config_transaction_id) {
+            result = PROVISION_RESULT_BAD_TRANSACTION;
+            break;
+        }
+        if (!lorawan_config_is_valid(&g_staged_config)) {
+            result = PROVISION_RESULT_INVALID_VALUE;
+            break;
+        }
+        if (!lorawan_config_commit_staged()) {
+            result = PROVISION_RESULT_STORAGE_ERROR;
+            break;
+        }
+        result = g_config_waiting_reboot ? PROVISION_RESULT_REBOOT_REQUIRED
+                                         : PROVISION_RESULT_OK;
+        break;
+
+    case PROVISION_ABORT:
+        if (size != 4 || !g_config_transaction_open ||
+            transaction_id != g_config_transaction_id) {
+            result = PROVISION_RESULT_BAD_TRANSACTION;
+            break;
+        }
+        g_config_transaction_open = false;
+        g_staged_credentials_changed = false;
+        result = PROVISION_RESULT_OK;
+        break;
+
+    case PROVISION_REBOOT:
+        if (size != 4 || g_config_transaction_open) {
+            result = PROVISION_RESULT_BAD_TRANSACTION;
+            break;
+        }
+        g_reset_command_transaction_id = transaction_id;
+        g_reset_reason_code = 1;
+        g_recovery_reset_requested = true;
+        result = PROVISION_RESULT_OK;
+        break;
+
+    case PROVISION_HEARTBEAT_ACK:
+        if (size != 4 || !g_heartbeat_waiting ||
+            transaction_id != g_heartbeat_sequence) {
+            result = PROVISION_RESULT_BAD_TRANSACTION;
+            break;
+        }
+        g_heartbeat_waiting = false;
+        g_heartbeat_retries = 0;
+        g_heartbeat_due = false;
+        g_heartbeat_retry_ms = 0;
+        g_uplink_failure_active = false;
+        g_uplink_failure_started_ms = 0;
+        if (g_config_pending_confirm) lorawan_config_promote_pending();
+        result = PROVISION_RESULT_OK;
+        break;
+
+    case PROVISION_REQUEST_STATUS:
+        if (size != 4) {
+            result = PROVISION_RESULT_BAD_FRAME;
+            break;
+        }
+        g_diagnostic_part = 1;
+        g_diagnostics_due = true;
+        result = PROVISION_RESULT_OK;
+        break;
+
+    default:
+        result = PROVISION_RESULT_BAD_FRAME;
+        break;
+    }
+
+    lorawan_queue_provisioning_result(opcode, transaction_id, parameter_id, result);
+}
+
 /* ══════════════════════════════════════════════════════════════
  *  MAC CALLBACKS
  * ══════════════════════════════════════════════════════════════ */
@@ -530,16 +1394,64 @@ static void LoRaWAN_OnMacProcessNotify(void) { LoRaWANMacProcessPending = true; 
 /* ── McpsConfirm (TX complete) ─────────────────────────────── */
 static void LoRaWAN_McpsConfirm(McpsConfirm_t *c) {
     LoRaWANTxInProgress = false;
+    g_tx_stuck_reported = false;
 
     /* Green flash = TX confirmed OK */
     led_event_flash(0, 50, 0, 500);
 
-    ESP_LOGI(TAG_LORA, "McpsConfirm: Status=%d DR=%d Ack=%d", c->Status, c->Datarate, c->AckReceived);
+    ESP_LOGI(TAG_LORA, "McpsConfirm: Status=%d DR=%d Ack=%d NbTrans=%u",
+             c->Status, c->Datarate, c->AckReceived, c->NbTrans);
 
     LoRaWANUplinkCounter = c->UpLinkCounter + 1;
-#if !LORAWAN_USE_OTAA
-    lorawan_save_frame_counter(LORAWAN_NVS_FCNT_UP, LoRaWANUplinkCounter);
-#endif
+    if (!g_lorawan_config.use_otaa)
+        lorawan_save_frame_counter(LORAWAN_NVS_FCNT_UP, LoRaWANUplinkCounter);
+
+    uint32_t now = lorawan_get_current_time_ms();
+    lorawan_tx_kind_t tx_kind = g_current_tx_kind;
+    bool was_confirmed = g_current_tx_confirmed;
+    g_current_tx_kind = LORAWAN_TX_NORMAL;
+    g_current_tx_confirmed = false;
+
+    if (was_confirmed && c->AckReceived) {
+        g_uplink_failure_active = false;
+        g_uplink_failure_started_ms = 0;
+        if (tx_kind == LORAWAN_TX_DIAGNOSTIC) {
+            if (g_diagnostic_part < 5) {
+                g_diagnostic_part++;
+                g_diagnostics_due = true;
+            } else {
+                g_diagnostic_part = 1;
+                g_diagnostic_report_pending = false;
+                g_health_state.report_pending = 0;
+                g_diagnostics_due = false;
+                lorawan_health_store();
+            }
+        }
+        if (g_config_pending_confirm && !g_lorawan_config.use_otaa)
+            lorawan_config_promote_pending();
+    } else if (was_confirmed) {
+        g_health_state.failed_confirmed_uplinks++;
+        lorawan_health_store();
+        if (tx_kind == LORAWAN_TX_DIAGNOSTIC) {
+            g_diagnostics_due = false;
+            g_diagnostics_retry_ms = now + LORAWAN_HEARTBEAT_RETRY_MS;
+        }
+        if (!g_uplink_failure_active) {
+            g_uplink_failure_active = true;
+            g_uplink_failure_started_ms = now;
+        }
+    }
+
+    if (tx_kind == LORAWAN_TX_RESET_STATUS) {
+        bool reset_status_acknowledged =
+            c->Status == LORAMAC_EVENT_INFO_STATUS_OK && c->AckReceived;
+        motor_mark_system_reset_acknowledged(reset_status_acknowledged);
+        ESP_LOGW(TAG_LORA,
+                 "Reset status TX complete (ack=%d); proceeding with restart",
+                 reset_status_acknowledged);
+        g_reset_phase = LORAWAN_RESET_EXECUTE;
+        g_reset_execute_at_ms = now + 1500U;
+    }
     LoRaWANAppState = LORAWAN_STATE_IDLE;
 }
 
@@ -547,9 +1459,8 @@ static void LoRaWAN_McpsConfirm(McpsConfirm_t *c) {
 static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
     if (ind->Status != LORAMAC_EVENT_INFO_STATUS_OK) return;
     LoRaWANDownlinkCounter = ind->DownLinkCounter;
-#if !LORAWAN_USE_OTAA
-    lorawan_save_frame_counter(LORAWAN_NVS_FCNT_DOWN, ind->DownLinkCounter);
-#endif
+    if (!g_lorawan_config.use_otaa)
+        lorawan_save_frame_counter(LORAWAN_NVS_FCNT_DOWN, ind->DownLinkCounter);
 
     /* Magenta flash on any downlink */
     led_event_flash(50, 0, 50, 1500);
@@ -562,14 +1473,23 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
 #ifdef CONFIG_LORAWAN_DOWNLINK_LOGS
     if (ind->BufferSize > 0 && ind->Buffer) {
-        lorawan_log_raw_downlink(ind->Buffer, ind->BufferSize);
-        lorawan_log_decoded_downlink(ind->Port, ind->Buffer, ind->BufferSize);
+        if (ind->Port == LORAWAN_PROVISIONING_PORT) {
+            DOWNLINK_LOGI("Provisioning command received (%u bytes); values redacted",
+                          ind->BufferSize);
+        } else {
+            lorawan_log_raw_downlink(ind->Buffer, ind->BufferSize);
+            lorawan_log_decoded_downlink(ind->Port, ind->Buffer, ind->BufferSize);
+        }
     }
 #endif
 
     if (ind->BufferSize == 0 || !ind->Buffer) return;
 
     switch (ind->Port) {
+    case LORAWAN_PROVISIONING_PORT:
+        lorawan_handle_provisioning_downlink(ind->Buffer, ind->BufferSize);
+        break;
+
     /* ─── PORT 1: COMMAND PROTOCOL ─── */
     case 1: {
         uint8_t *buf = ind->Buffer;
@@ -1009,6 +1929,10 @@ static void LoRaWAN_MlmeConfirm(MlmeConfirm_t *c) {
                          lorawan_status_to_string(classStatus));
 
             lorawan_ready = true;
+            g_config_join_failures = 0;
+            if (g_config_pending_confirm && classStatus == LORAMAC_STATUS_OK) {
+                lorawan_config_promote_pending();
+            }
             g_led_idle_mode = LED_IDLE_SOLID_CYAN;
             led_event_flash(50, 25, 0, 3000);
             MibRequestConfirm_t mib;
@@ -1020,6 +1944,10 @@ static void LoRaWAN_MlmeConfirm(MlmeConfirm_t *c) {
         } else {
             lorawan_ready = false;
             lorawan_next_join_attempt_ms = lorawan_get_current_time_ms() + 30000;
+            if (g_config_pending_confirm &&
+                ++g_config_join_failures >= 5) {
+                lorawan_config_rollback_pending();
+            }
             ESP_LOGW(TAG_LORA, "OTAA join failed: %s",
                      lorawan_event_status_to_string(c->Status));
         }
@@ -1059,19 +1987,88 @@ static void LoRaWAN_MlmeIndication(MlmeIndication_t *m) { (void)m; }
  *  SEND UPLINK
  * ══════════════════════════════════════════════════════════════ */
 
+static LoRaMacStatus_t lorawan_query_tx_possible(uint8_t size,
+                                                  LoRaMacTxInfo_t *tx_info,
+                                                  uint8_t *tx_datarate) {
+    MibRequestConfirm_t mib = {0};
+    mib.Type = MIB_CHANNELS_DATARATE;
+    LoRaMacStatus_t status = LoRaMacMibGetRequestConfirm(&mib);
+    if (status != LORAMAC_STATUS_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to read current uplink data rate: %s",
+                 lorawan_status_to_string(status));
+        return status;
+    }
+
+    uint8_t current_datarate = (uint8_t)mib.Param.ChannelsDatarate;
+    status = LoRaMacQueryTxPossible(size, tx_info);
+    if (status == LORAMAC_STATUS_OK) {
+        *tx_datarate = current_datarate;
+        return status;
+    }
+    if (status != LORAMAC_STATUS_LENGTH_ERROR || current_datarate >= DR_5) {
+        return status;
+    }
+
+    for (uint8_t datarate = current_datarate + 1U;
+         datarate <= DR_5; datarate++) {
+        MibRequestConfirm_t rate_mib = {0};
+        rate_mib.Type = MIB_CHANNELS_DATARATE;
+        rate_mib.Param.ChannelsDatarate = datarate;
+        status = LoRaMacMibSetRequestConfirm(&rate_mib);
+        if (status != LORAMAC_STATUS_OK) {
+            ESP_LOGW(TAG_LORA, "Unable to test uplink DR%u: %s",
+                     (unsigned)datarate, lorawan_status_to_string(status));
+            break;
+        }
+
+        status = LoRaMacQueryTxPossible(size, tx_info);
+        if (status == LORAMAC_STATUS_OK) {
+            *tx_datarate = datarate;
+            ESP_LOGW(TAG_LORA,
+                     "Uplink payload %u bytes needs DR%u; raised from DR%u",
+                     (unsigned)size, (unsigned)datarate,
+                     (unsigned)current_datarate);
+            return status;
+        }
+        if (status != LORAMAC_STATUS_LENGTH_ERROR) {
+            break;
+        }
+    }
+
+    MibRequestConfirm_t restore_mib = {0};
+    restore_mib.Type = MIB_CHANNELS_DATARATE;
+    restore_mib.Param.ChannelsDatarate = current_datarate;
+    LoRaMacStatus_t restore_status =
+        LoRaMacMibSetRequestConfirm(&restore_mib);
+    if (restore_status != LORAMAC_STATUS_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to restore uplink DR%u: %s",
+                 (unsigned)current_datarate,
+                 lorawan_status_to_string(restore_status));
+        return restore_status;
+    }
+
+    return LoRaMacQueryTxPossible(size, tx_info);
+}
+
 static LoRaMacStatus_t lorawan_send_uplink(uint8_t *data, uint8_t size,
-                                            uint8_t port, bool confirmed) {
+                                            uint8_t port, bool confirmed,
+                                            lorawan_tx_kind_t tx_kind) {
     if (!lorawan_ready) return LORAMAC_STATUS_NO_NETWORK_JOINED;
-    if (LoRaWANTxInProgress) return LORAMAC_STATUS_BUSY;
+    if (LoRaWANTxInProgress || LoRaMacIsBusy()) return LORAMAC_STATUS_BUSY;
 
     McpsReq_t req;
     LoRaMacTxInfo_t txInfo;
+    uint8_t tx_datarate;
 
-    LoRaMacStatus_t s = LoRaMacQueryTxPossible(size, &txInfo);
+    LoRaMacStatus_t s = lorawan_query_tx_possible(size, &txInfo,
+                                                   &tx_datarate);
     if (s != LORAMAC_STATUS_OK) {
-        if (s == LORAMAC_STATUS_DUTYCYCLE_RESTRICTED) return s;
-        if (size > txInfo.MaxPossibleApplicationDataSize)
-            size = txInfo.MaxPossibleApplicationDataSize;
+        if (s == LORAMAC_STATUS_LENGTH_ERROR) {
+            ESP_LOGW(TAG_LORA, "Uplink payload too large for current DR: %u > %u bytes",
+                     (unsigned)size,
+                     (unsigned)txInfo.MaxPossibleApplicationDataSize);
+        }
+        return s;
     }
 
     if (LoRaWANUplinkCounter > 0 && (LoRaWANUplinkCounter % LORAWAN_LINK_CHECK_INTERVAL) == 0) {
@@ -1083,17 +2080,20 @@ static LoRaMacStatus_t lorawan_send_uplink(uint8_t *data, uint8_t size,
         req.Req.Confirmed.fPort = port;
         req.Req.Confirmed.fBuffer = data;
         req.Req.Confirmed.fBufferSize = size;
-        req.Req.Confirmed.Datarate = DR_5;
+        req.Req.Confirmed.Datarate = tx_datarate;
+        req.Req.Confirmed.NbTrials = LORAWAN_CONFIRMED_UPLINK_ATTEMPTS;
     } else {
         req.Type = MCPS_UNCONFIRMED;
         req.Req.Unconfirmed.fPort = port;
         req.Req.Unconfirmed.fBuffer = data;
         req.Req.Unconfirmed.fBufferSize = size;
-        req.Req.Unconfirmed.Datarate = DR_5;
+        req.Req.Unconfirmed.Datarate = tx_datarate;
     }
 
     s = LoRaMacMcpsRequest(&req);
     if (s == LORAMAC_STATUS_OK) {
+        g_current_tx_kind = tx_kind;
+        g_current_tx_confirmed = confirmed;
         LoRaWANTxInProgress = true;
         lorawan_tx_start_time = lorawan_get_current_time_ms();
         LoRaWANAppState = LORAWAN_STATE_TX_PENDING;
@@ -1114,18 +2114,220 @@ static LoRaMacStatus_t lorawan_send_uplink(uint8_t *data, uint8_t size,
  * ══════════════════════════════════════════════════════════════ */
 
 static void lorawan_print_credentials(void) {
-#if LORAWAN_USE_OTAA
-    ESP_LOGI(TAG_LORA, "DevEUI: %02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X  JoinEUI: %02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X  Region: AS923  OTAA Class C",
-             LoRaDevEui[0],LoRaDevEui[1],LoRaDevEui[2],LoRaDevEui[3],
-             LoRaDevEui[4],LoRaDevEui[5],LoRaDevEui[6],LoRaDevEui[7],
-             LoRaJoinEui[0],LoRaJoinEui[1],LoRaJoinEui[2],LoRaJoinEui[3],
-             LoRaJoinEui[4],LoRaJoinEui[5],LoRaJoinEui[6],LoRaJoinEui[7]);
-#else
-    ESP_LOGI(TAG_LORA, "DevAddr: %08lX  DevEUI: %02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X  Region: AS923  ABP Class C",
-             LoRaDevAddr,
-             LoRaDevEui[0],LoRaDevEui[1],LoRaDevEui[2],LoRaDevEui[3],
-             LoRaDevEui[4],LoRaDevEui[5],LoRaDevEui[6],LoRaDevEui[7]);
-#endif
+    ESP_LOGI(TAG_LORA, "Region: AS923  Activation: %s  Class C",
+             g_lorawan_config.use_otaa ? "OTAA" : "ABP");
+}
+
+static uint8_t lorawan_build_heartbeat(uint8_t *buffer, size_t capacity,
+                                       uint16_t sequence) {
+    int length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"hb\",\"s\":%u,\"b\":%lu,\"r\":%lu}",
+                          sequence,
+                          (unsigned long)g_device_boot_count,
+                          (unsigned long)g_health_state.recovery_reset_count);
+    if (length <= 0 || (size_t)length >= capacity) return 0;
+    return (uint8_t)length;
+}
+
+static uint8_t lorawan_build_diagnostic(uint8_t *buffer, size_t capacity,
+                                       uint8_t part) {
+    int length;
+    if (part == 1) {
+        length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"d\",\"b\":%lu,\"r\":%lu,\"q\":%u,\"h\":%u}",
+                          (unsigned long)g_device_boot_count,
+                          (unsigned long)g_health_state.recovery_reset_count,
+                          (unsigned)g_health_state.last_reset_reason,
+                          (unsigned)g_boot_reset_reason);
+    } else if (part == 2) {
+        uint32_t failure_seconds = g_health_state.report_pending
+            ? g_health_state.last_failure_duration_ms / 1000U
+            : g_uplink_failure_active
+                ? (lorawan_get_current_time_ms() - g_uplink_failure_started_ms) / 1000U
+                : g_health_state.last_failure_duration_ms / 1000U;
+        length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"f\",\"n\":%lu,\"s\":%lu,\"m\":%u}",
+                          (unsigned long)g_health_state.failed_confirmed_uplinks,
+                          (unsigned long)failure_seconds,
+                          (unsigned)motor_toggle_state);
+    } else if (part == 3) {
+        MibRequestConfirm_t mib = {0};
+        mib.Type = MIB_CHANNELS_DATARATE;
+        LoRaMacStatus_t status = LoRaMacMibGetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) {
+            ESP_LOGE(TAG_LORA, "Failed to read current uplink data rate: %s",
+                     lorawan_status_to_string(status));
+            return 0;
+        }
+        uint8_t current_datarate = (uint8_t)mib.Param.ChannelsDatarate;
+        mib.Type = MIB_DEVICE_CLASS;
+        status = LoRaMacMibGetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) {
+            ESP_LOGE(TAG_LORA, "Failed to read current device class: %s",
+                     lorawan_status_to_string(status));
+            return 0;
+        }
+        uint8_t current_class = (uint8_t)mib.Param.Class;
+        length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"u\",\"a\":%u,\"d\":%u,\"c\":%u}",
+                          (unsigned)g_lorawan_config.adr_enabled,
+                          (unsigned)current_datarate,
+                          (unsigned)current_class);
+    } else if (part == 4) {
+        MibRequestConfirm_t mib = {0};
+        mib.Type = MIB_RX2_CHANNEL;
+        LoRaMacStatus_t status = LoRaMacMibGetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) {
+            ESP_LOGE(TAG_LORA, "Failed to read RX2 configuration: %s",
+                     lorawan_status_to_string(status));
+            return 0;
+        }
+        uint32_t rx2_frequency = mib.Param.Rx2Channel.Frequency / 1000U;
+        uint8_t rx2_datarate = mib.Param.Rx2Channel.Datarate;
+        mib.Type = MIB_RXC_CHANNEL;
+        status = LoRaMacMibGetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) {
+            ESP_LOGE(TAG_LORA, "Failed to read Class C RX configuration: %s",
+                     lorawan_status_to_string(status));
+            return 0;
+        }
+        uint32_t rxc_frequency = mib.Param.RxCChannel.Frequency / 1000U;
+        uint8_t rxc_datarate = mib.Param.RxCChannel.Datarate;
+        length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"x\",\"f\":%lu,\"d\":%u,\"c\":%lu,\"e\":%u}",
+                          (unsigned long)rx2_frequency, (unsigned)rx2_datarate,
+                          (unsigned long)rxc_frequency, (unsigned)rxc_datarate);
+    } else if (part == 5) {
+        length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"c\",\"v\":[%lu,%lu,%lu]}",
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[0] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[1] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[2] / 1000U));
+    } else {
+        return 0;
+    }
+
+    if (length <= 0 || (size_t)length >= capacity) return 0;
+    return (uint8_t)length;
+}
+
+static uint8_t lorawan_build_reset_status(uint8_t *buffer, size_t capacity) {
+    static const char status[] =
+        "{\"rwDevButton\":2,\"active\":false,\"status_run\":false}";
+    size_t length = sizeof(status) - 1;
+    if (length >= capacity) return 0;
+    memcpy(buffer, status, length);
+    return (uint8_t)length;
+}
+
+static void lorawan_process_boot_recovery(void) {
+    if (!g_boot_recovery_pending || !lorawan_ready ||
+        !atm90e32_has_valid_readings ||
+        motor_toggle_state || LoRaWANTxInProgress ||
+        lorawan_cmd_queue_count != 0) {
+        return;
+    }
+
+    bool three_phases_valid =
+        atm_voltage_a > PHASE_VOLTAGE_THRESHOLD &&
+        atm_voltage_b > PHASE_VOLTAGE_THRESHOLD &&
+        atm_voltage_c > PHASE_VOLTAGE_THRESHOLD;
+    bool safe_to_restore = three_phases_valid && is_voltage_within_limits();
+    bool restored = motor_complete_system_reset_recovery(safe_to_restore);
+    if (!motor_has_pending_system_reset()) {
+        g_boot_recovery_pending = false;
+        g_health_state.report_pending = 1;
+        g_diagnostic_report_pending = true;
+        g_diagnostics_due = true;
+        if (restored) {
+            ESP_LOGI(TAG_LORA, "Motor restored after reset; three-phase voltage checks passed");
+        } else {
+            ESP_LOGW(TAG_LORA, "Motor remains OFF after reset; restore acknowledgment or voltage checks missing");
+        }
+        lorawan_health_store();
+    }
+}
+
+static void lorawan_process_recovery_reset(uint32_t now) {
+    if (g_recovery_reset_requested && g_reset_phase == LORAWAN_RESET_IDLE) {
+        g_recovery_reset_requested = false;
+        g_reset_phase = LORAWAN_RESET_PREPARE;
+        g_motor_reset_prepared = false;
+        g_reset_status_deadline_ms = 0;
+    }
+
+    if (g_reset_phase == LORAWAN_RESET_PREPARE) {
+        if (!g_motor_reset_prepared) {
+            if (g_reset_status_retry_ms != 0 &&
+                (int32_t)(now - g_reset_status_retry_ms) < 0) {
+                return;
+            }
+            if (!motor_prepare_for_system_reset(NULL)) {
+                g_reset_status_retry_ms = now + 30000U;
+                return;
+            }
+            g_motor_reset_prepared = true;
+            g_reset_status_retry_ms = 0;
+            g_reset_status_deadline_ms =
+                now + LORAWAN_RESET_STATUS_TIMEOUT_MS;
+            ESP_LOGW(TAG_LORA, "Preparing safe recovery reset: reason=%u txn=%u",
+                     (unsigned)g_reset_reason_code,
+                     (unsigned)g_reset_command_transaction_id);
+        }
+
+        if (LoRaWANTxInProgress || LoRaMacIsBusy() ||
+            lorawan_cmd_queue_count != 0) {
+            if ((int32_t)(now - g_reset_status_deadline_ms) >= 0) {
+                ESP_LOGE(TAG_LORA,
+                         "Reset status did not complete within %lu ms; restarting",
+                         (unsigned long)LORAWAN_RESET_STATUS_TIMEOUT_MS);
+                motor_mark_system_reset_acknowledged(false);
+                g_reset_phase = LORAWAN_RESET_EXECUTE;
+                g_reset_execute_at_ms = now + 1500U;
+            }
+            return;
+        }
+
+        uint8_t payload[96];
+        uint8_t length = lorawan_build_reset_status(payload, sizeof(payload));
+        if (length == 0) {
+            ESP_LOGE(TAG_LORA, "Unable to build motor-off reset status uplink");
+            motor_mark_system_reset_acknowledged(false);
+            g_reset_phase = LORAWAN_RESET_EXECUTE;
+            g_reset_execute_at_ms = now + 1500U;
+            return;
+        }
+        LoRaMacStatus_t status = lorawan_send_uplink(
+            payload, length, LORAWAN_APP_PORT, true, LORAWAN_TX_RESET_STATUS);
+        if (status == LORAMAC_STATUS_OK) {
+            return;
+        } else {
+            ESP_LOGE(TAG_LORA, "Reset status uplink could not start: %s",
+                     lorawan_status_to_string(status));
+            motor_mark_system_reset_acknowledged(false);
+            g_reset_phase = LORAWAN_RESET_EXECUTE;
+            g_reset_execute_at_ms = now + 1500U;
+        }
+        return;
+    }
+
+    if (g_reset_phase == LORAWAN_RESET_EXECUTE &&
+        (int32_t)(now - g_reset_execute_at_ms) >= 0) {
+        g_health_state.recovery_reset_count++;
+        g_health_state.last_reset_reason = g_reset_reason_code;
+        g_health_state.last_failure_duration_ms = g_uplink_failure_active
+            ? now - g_uplink_failure_started_ms : 0;
+        g_health_state.report_pending = 1;
+        if (!lorawan_health_store()) {
+            ESP_LOGE(TAG_LORA,
+                     "Unable to persist health before recovery reset; proceeding");
+        }
+        ESP_LOGW(TAG_LORA, "Restarting after recovery reset (reason=%u, uplink failures=%lu)",
+                 (unsigned)g_reset_reason_code,
+                 (unsigned long)g_health_state.failed_confirmed_uplinks);
+        g_reset_phase = LORAWAN_RESET_IDLE;
+        esp_restart();
+    }
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -1134,6 +2336,27 @@ static void lorawan_print_credentials(void) {
 
 void lorawan_task(void *pvParameters) {
     ESP_LOGI(TAG_LORA, "LoRaWAN task starting...");
+    g_boot_reset_reason = esp_reset_reason();
+    if (!lorawan_config_load()) {
+        ESP_LOGE(TAG_LORA, "LoRaWAN configuration could not be loaded safely");
+        vTaskDelete(NULL);
+        return;
+    }
+    if (!lorawan_health_load_and_count_boot()) {
+        ESP_LOGE(TAG_LORA, "LoRaWAN health state could not be loaded safely");
+        vTaskDelete(NULL);
+        return;
+    }
+    g_boot_recovery_pending = motor_has_pending_system_reset();
+    if (g_boot_recovery_pending) g_diagnostics_due = false;
+    g_uplink_failure_active = true;
+    g_uplink_failure_started_ms = lorawan_get_current_time_ms();
+    g_last_heartbeat_ms = g_uplink_failure_started_ms;
+    g_heartbeat_due = true;
+    if (g_config_pending_boot) {
+        g_diagnostics_due = true;
+        g_diagnostic_report_pending = true;
+    }
 
     /* ── Hard-reset SX1262 ── */
     gpio_reset_pin(RADIO_RESET);
@@ -1180,67 +2403,100 @@ void lorawan_task(void *pvParameters) {
 
     /* ── Activation parameters ── */
     MibRequestConfirm_t mib;
-
-#if LORAWAN_USE_OTAA
-    mib.Type = MIB_DEV_EUI;  mib.Param.DevEui  = LoRaDevEui;  LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_JOIN_EUI; mib.Param.JoinEui = LoRaJoinEui; LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_APP_KEY;  mib.Param.AppKey  = LoRaAppKey; LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_NWK_KEY;  mib.Param.NwkKey  = LoRaAppKey; LoRaMacMibSetRequestConfirm(&mib);
-#else
-    mib.Type = MIB_DEV_ADDR;           mib.Param.DevAddr = LoRaDevAddr;           LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_F_NWK_S_INT_KEY;    mib.Param.FNwkSIntKey = LoRaNwkSKey;       LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_S_NWK_S_INT_KEY;    mib.Param.SNwkSIntKey = LoRaNwkSKey;       LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_NWK_S_ENC_KEY;      mib.Param.NwkSEncKey  = LoRaNwkSKey;       LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_APP_S_KEY;          mib.Param.AppSKey     = LoRaAppSKey;       LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_NETWORK_ACTIVATION; mib.Param.NetworkActivation = ACTIVATION_TYPE_ABP; LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_ABP_LORAWAN_VERSION; mib.Param.AbpLrWanVersion.Value = 0x01000300; LoRaMacMibSetRequestConfirm(&mib);
-#endif
-
-#if LORAWAN_USE_OTAA
-    LoRaWANUplinkCounter = 0;
-    LoRaWANDownlinkCounter = 0;
-#else
-    LoRaWANUplinkCounter = lorawan_load_frame_counter(LORAWAN_NVS_FCNT_UP, 0);
-    uint32_t saved_downlink_counter =
-        lorawan_load_frame_counter(LORAWAN_NVS_FCNT_DOWN, UINT32_MAX);
-    LoRaWANDownlinkCounter = (saved_downlink_counter == UINT32_MAX)
-        ? 0 : saved_downlink_counter;
-
-    LoRaMacCryptoStatus_t fcnt_status =
-        LoRaMacCryptoSetFCntUp(LoRaWANUplinkCounter);
-    if (fcnt_status == LORAMAC_CRYPTO_SUCCESS) {
-        fcnt_status = LoRaMacCryptoSetFCntDown(saved_downlink_counter);
-    }
-    if (fcnt_status != LORAMAC_CRYPTO_SUCCESS) {
-        ESP_LOGE(TAG_LORA, "Failed to restore ABP frame counters: crypto status=%d",
-                 fcnt_status);
-        vTaskDelete(NULL);
-        return;
-    }
-    if (saved_downlink_counter == UINT32_MAX) {
-        ESP_LOGI(TAG_LORA, "Restored ABP frame counters: up=%lu down=initial",
-                 (unsigned long)LoRaWANUplinkCounter);
+    if (g_lorawan_config.use_otaa) {
+        mib.Type = MIB_DEV_EUI;  mib.Param.DevEui = LoRaDevEui;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set DevEUI");
+        mib.Type = MIB_JOIN_EUI; mib.Param.JoinEui = LoRaJoinEui;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set JoinEUI");
+        mib.Type = MIB_APP_KEY; mib.Param.AppKey = LoRaAppKey;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set AppKey");
+        mib.Type = MIB_NWK_KEY; mib.Param.NwkKey = LoRaAppKey;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set NwkKey");
+        LoRaWANUplinkCounter = 0;
+        LoRaWANDownlinkCounter = 0;
     } else {
-        ESP_LOGI(TAG_LORA, "Restored ABP frame counters: up=%lu down=%lu",
+        mib.Type = MIB_DEV_ADDR; mib.Param.DevAddr = LoRaDevAddr;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP DevAddr");
+        mib.Type = MIB_F_NWK_S_INT_KEY; mib.Param.FNwkSIntKey = LoRaNwkSKey;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP NwkSKey");
+        mib.Type = MIB_S_NWK_S_INT_KEY; mib.Param.SNwkSIntKey = LoRaNwkSKey;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP SNwkSIntKey");
+        mib.Type = MIB_NWK_S_ENC_KEY; mib.Param.NwkSEncKey = LoRaNwkSKey;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP NwkSEncKey");
+        mib.Type = MIB_APP_S_KEY; mib.Param.AppSKey = LoRaAppSKey;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP AppSKey");
+        mib.Type = MIB_NETWORK_ACTIVATION;
+        mib.Param.NetworkActivation = ACTIVATION_TYPE_ABP;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to activate ABP");
+        mib.Type = MIB_ABP_LORAWAN_VERSION;
+        mib.Param.AbpLrWanVersion.Value = 0x01000300;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP LoRaWAN version");
+
+        LoRaWANUplinkCounter = lorawan_load_frame_counter(LORAWAN_NVS_FCNT_UP, 0);
+        uint32_t saved_downlink_counter =
+            lorawan_load_frame_counter(LORAWAN_NVS_FCNT_DOWN, UINT32_MAX);
+        LoRaWANDownlinkCounter = (saved_downlink_counter == UINT32_MAX)
+            ? 0 : saved_downlink_counter;
+
+        LoRaMacCryptoStatus_t fcnt_status =
+            LoRaMacCryptoSetFCntUp(LoRaWANUplinkCounter);
+        if (fcnt_status == LORAMAC_CRYPTO_SUCCESS)
+            fcnt_status = LoRaMacCryptoSetFCntDown(saved_downlink_counter);
+        if (fcnt_status != LORAMAC_CRYPTO_SUCCESS) {
+            ESP_LOGE(TAG_LORA, "Failed to restore ABP frame counters: crypto status=%d",
+                     fcnt_status);
+            vTaskDelete(NULL);
+            return;
+        }
+        ESP_LOGI(TAG_LORA, "Restored ABP frame counters: up=%lu down=%s",
                  (unsigned long)LoRaWANUplinkCounter,
-                 (unsigned long)saved_downlink_counter);
+                 saved_downlink_counter == UINT32_MAX ? "initial" : "saved");
     }
-#endif
 
     /* ── Radio parameters ── */
-    mib.Type = MIB_ADR; mib.Param.AdrEnable = true; LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_CHANNELS_DEFAULT_DATARATE; mib.Param.ChannelsDefaultDatarate = DR_5; LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_CHANNELS_DATARATE;         mib.Param.ChannelsDatarate         = DR_5; LoRaMacMibSetRequestConfirm(&mib);
+    mib.Type = MIB_ADR;
+    mib.Param.AdrEnable = g_lorawan_config.adr_enabled != 0;
+    status = LoRaMacMibSetRequestConfirm(&mib);
+    if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to apply ADR setting");
+    mib.Type = MIB_CHANNELS_DEFAULT_DATARATE;
+    mib.Param.ChannelsDefaultDatarate = g_lorawan_config.datarate;
+    LoRaMacMibSetRequestConfirm(&mib);
+    mib.Type = MIB_CHANNELS_DATARATE;
+    mib.Param.ChannelsDatarate = g_lorawan_config.datarate;
+    LoRaMacMibSetRequestConfirm(&mib);
 
     mib.Type = MIB_PUBLIC_NETWORK; mib.Param.EnablePublicNetwork = true; LoRaMacMibSetRequestConfirm(&mib);
     mib.Type = MIB_CHANNELS_DEFAULT_TX_POWER; mib.Param.ChannelsDefaultTxPower = TX_POWER_0; LoRaMacMibSetRequestConfirm(&mib);
     mib.Type = MIB_SYSTEM_MAX_RX_ERROR; mib.Param.SystemMaxRxError = 50; LoRaMacMibSetRequestConfirm(&mib);
 
-    /* RX2 / RXC channels — 923.3 MHz DR2 */
-    mib.Type = MIB_RX2_CHANNEL;         mib.Param.Rx2Channel.Frequency = 923300000;        mib.Param.Rx2Channel.Datarate = DR_2;         LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_RX2_DEFAULT_CHANNEL;  mib.Param.Rx2DefaultChannel.Frequency = 923300000;  mib.Param.Rx2DefaultChannel.Datarate = DR_2;  LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_RXC_CHANNEL;         mib.Param.RxCChannel.Frequency = 923200000;        mib.Param.RxCChannel.Datarate = DR_2;         LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_RXC_DEFAULT_CHANNEL;  mib.Param.RxCDefaultChannel.Frequency = 923200000;  mib.Param.RxCDefaultChannel.Datarate = DR_2;  LoRaMacMibSetRequestConfirm(&mib);
+    /* RX2 / RXC channels — 923.2 MHz DR2 */
+    mib.Type = MIB_RX2_CHANNEL;
+    mib.Param.Rx2Channel.Frequency = g_lorawan_config.rx2_frequency;
+    mib.Param.Rx2Channel.Datarate = g_lorawan_config.rx2_datarate;
+    LoRaMacMibSetRequestConfirm(&mib);
+    mib.Type = MIB_RX2_DEFAULT_CHANNEL;
+    mib.Param.Rx2DefaultChannel.Frequency = g_lorawan_config.rx2_frequency;
+    mib.Param.Rx2DefaultChannel.Datarate = g_lorawan_config.rx2_datarate;
+    LoRaMacMibSetRequestConfirm(&mib);
+    mib.Type = MIB_RXC_CHANNEL;
+    mib.Param.RxCChannel.Frequency = g_lorawan_config.rx2_frequency;
+    mib.Param.RxCChannel.Datarate = g_lorawan_config.rx2_datarate;
+    LoRaMacMibSetRequestConfirm(&mib);
+    mib.Type = MIB_RXC_DEFAULT_CHANNEL;
+    mib.Param.RxCDefaultChannel.Frequency = g_lorawan_config.rx2_frequency;
+    mib.Param.RxCDefaultChannel.Datarate = g_lorawan_config.rx2_datarate;
+    LoRaMacMibSetRequestConfirm(&mib);
 
     /* ── Uplink channel plan ──────────────────────────────────────────────
      * The AS923 defaults provide 923.5 and 923.4 MHz; add the server's
@@ -1251,50 +2507,63 @@ void lorawan_task(void *pvParameters) {
         ch.DrRange.Fields.Min = DR_0;
         ch.DrRange.Fields.Max = DR_5;
         ch.Band = 0;
-        ch.Frequency = 923200000;
+        ch.Frequency = g_lorawan_config.uplink_frequencies[2];
 
         LoRaMacStatus_t cs = LoRaMacChannelAdd(2, ch);
-        ESP_LOGI(TAG_LORA, "Channel 2: 923200000 Hz %s",
-                 cs == LORAMAC_STATUS_OK ? "OK" : lorawan_status_to_string(cs));
+        if (cs != LORAMAC_STATUS_OK) {
+            ESP_LOGE(TAG_LORA, "Failed to configure uplink channel 2: %s",
+                     lorawan_status_to_string(cs));
+            vTaskDelete(NULL);
+            return;
+        }
+        ESP_LOGI(TAG_LORA, "Uplink channel 2: %lu Hz",
+                 (unsigned long)ch.Frequency);
     }
 
-#if !LORAWAN_USE_OTAA
-    /* Class C for ABP; OTAA switches after the join request completes. */
-    mib.Type = MIB_DEVICE_CLASS; mib.Param.Class = CLASS_C;
-    status = LoRaMacMibSetRequestConfirm(&mib);
-    if (status != LORAMAC_STATUS_OK)
-        ESP_LOGE(TAG_LORA, "Failed Class C: %s", lorawan_status_to_string(status));
-#endif
+    if (!g_lorawan_config.use_otaa) {
+        mib.Type = MIB_DEVICE_CLASS;
+        mib.Param.Class = CLASS_C;
+        status = LoRaMacMibSetRequestConfirm(&mib);
+        if (status != LORAMAC_STATUS_OK) {
+            ESP_LOGE(TAG_LORA, "Failed Class C: %s", lorawan_status_to_string(status));
+            vTaskDelete(NULL);
+            return;
+        }
+    }
 
     lorawan_print_credentials();
-#if LORAWAN_USE_OTAA
-    lorawan_ready = false;
-    LoRaWANAppState = LORAWAN_STATE_IDLE;
-    ESP_LOGI(TAG_LORA, "OTAA selected  UL:923.2/923.4/923.5 MHz  RXC:923.2/DR2");
+    if (g_lorawan_config.use_otaa) {
+        lorawan_ready = false;
+        LoRaWANAppState = LORAWAN_STATE_IDLE;
+        ESP_LOGI(TAG_LORA, "OTAA selected; RX2/RXC=%lu Hz DR%u",
+                 (unsigned long)g_lorawan_config.rx2_frequency,
+                 g_lorawan_config.rx2_datarate);
 
-    MlmeReq_t joinReq;
-    joinReq.Type = MLME_JOIN;
-    joinReq.Req.Join.NetworkActivation = ACTIVATION_TYPE_OTAA;
-    joinReq.Req.Join.Datarate = DR_5;
-    if (lorawan_reserve_dev_nonce()) {
-        status = LoRaMacMlmeRequest(&joinReq);
-        if (status == LORAMAC_STATUS_OK) {
-            ESP_LOGI(TAG_LORA, "OTAA join request sent");
+        MlmeReq_t joinReq;
+        joinReq.Type = MLME_JOIN;
+        joinReq.Req.Join.NetworkActivation = ACTIVATION_TYPE_OTAA;
+        joinReq.Req.Join.Datarate = g_lorawan_config.datarate;
+        if (lorawan_reserve_dev_nonce()) {
+            status = LoRaMacMlmeRequest(&joinReq);
+            if (status == LORAMAC_STATUS_OK) {
+                ESP_LOGI(TAG_LORA, "OTAA join request sent");
+            } else {
+                lorawan_next_join_attempt_ms = lorawan_get_current_time_ms() + 30000;
+                ESP_LOGE(TAG_LORA, "OTAA join request failed: %s",
+                         lorawan_status_to_string(status));
+            }
         } else {
             lorawan_next_join_attempt_ms = lorawan_get_current_time_ms() + 30000;
-            ESP_LOGE(TAG_LORA, "OTAA join request failed: %s",
-                     lorawan_status_to_string(status));
         }
     } else {
-        lorawan_next_join_attempt_ms = lorawan_get_current_time_ms() + 30000;
+        lorawan_ready = true;
+        LoRaWANAppState = LORAWAN_STATE_IDLE;
+        ESP_LOGI(TAG_LORA, "ABP + Class C active; RX2/RXC=%lu Hz DR%u",
+                 (unsigned long)g_lorawan_config.rx2_frequency,
+                 g_lorawan_config.rx2_datarate);
+        led_event_flash(50, 25, 0, 3000);
+        g_led_idle_mode = LED_IDLE_SOLID_CYAN;
     }
-#else
-    lorawan_ready = true;
-    LoRaWANAppState = LORAWAN_STATE_IDLE;
-    ESP_LOGI(TAG_LORA, "ABP + CLASS C active  UL:923.2/923.4/923.5 MHz  RXC:923.2/DR2");
-    led_event_flash(50, 25, 0, 3000);
-    g_led_idle_mode = LED_IDLE_SOLID_CYAN;
-#endif
 
     uint32_t last_classc_log = 0;
     uint32_t classc_count = 0;
@@ -1312,14 +2581,13 @@ void lorawan_task(void *pvParameters) {
 
         uint32_t now = lorawan_get_current_time_ms();
 
-#if LORAWAN_USE_OTAA
-        if (!lorawan_ready && !LoRaWANTxInProgress &&
+        if (g_lorawan_config.use_otaa && !lorawan_ready && !LoRaWANTxInProgress &&
             lorawan_next_join_attempt_ms != 0 &&
             (int32_t)(now - lorawan_next_join_attempt_ms) >= 0) {
             MlmeReq_t joinReq;
             joinReq.Type = MLME_JOIN;
             joinReq.Req.Join.NetworkActivation = ACTIVATION_TYPE_OTAA;
-            joinReq.Req.Join.Datarate = DR_5;
+            joinReq.Req.Join.Datarate = g_lorawan_config.datarate;
             if (lorawan_reserve_dev_nonce()) {
                 LoRaMacStatus_t joinStatus = LoRaMacMlmeRequest(&joinReq);
                 if (joinStatus == LORAMAC_STATUS_OK) {
@@ -1334,7 +2602,53 @@ void lorawan_task(void *pvParameters) {
                 lorawan_next_join_attempt_ms = now + 30000;
             }
         }
-#endif
+
+        if (g_lorawan_config.diagnostics_enabled &&
+            (now - g_last_diagnostics_uplink_ms) >=
+                g_lorawan_config.diagnostics_interval_ms) {
+            if (!g_diagnostics_due) g_diagnostic_part = 1;
+            g_diagnostics_due = true;
+        }
+        if (!g_diagnostics_due && g_diagnostics_retry_ms != 0 &&
+            (int32_t)(now - g_diagnostics_retry_ms) >= 0) {
+            g_diagnostic_part = 1;
+            g_diagnostics_due = true;
+            g_diagnostics_retry_ms = 0;
+        }
+
+        if (g_heartbeat_waiting && !g_heartbeat_due &&
+            !LoRaWANTxInProgress &&
+            (int32_t)(now - g_heartbeat_retry_ms) >= 0) {
+            if (g_heartbeat_retries >= LORAWAN_HEARTBEAT_MAX_RETRIES) {
+                ESP_LOGE(TAG_LORA, "Heartbeat downlink unanswered after %u retries",
+                         (unsigned)LORAWAN_HEARTBEAT_MAX_RETRIES);
+                g_heartbeat_waiting = false;
+                g_reset_reason_code = 2;
+                g_recovery_reset_requested = true;
+            } else {
+                g_heartbeat_due = true;
+            }
+        } else if (!g_heartbeat_waiting && !g_heartbeat_due &&
+                   g_heartbeat_retry_ms != 0 &&
+                   (int32_t)(now - g_heartbeat_retry_ms) >= 0) {
+            g_heartbeat_retry_ms = 0;
+            g_heartbeat_due = true;
+        } else if (!g_heartbeat_waiting && !g_heartbeat_due &&
+                   g_heartbeat_retry_ms == 0 &&
+                   (now - g_last_heartbeat_ms) >= LORAWAN_HEARTBEAT_INTERVAL_MS) {
+            g_heartbeat_due = true;
+        }
+
+        if (g_uplink_failure_active &&
+            (now - g_uplink_failure_started_ms) >= LORAWAN_UPLINK_FAILURE_MS &&
+            g_reset_phase == LORAWAN_RESET_IDLE) {
+            ESP_LOGE(TAG_LORA, "Confirmed uplinks have failed for 30 minutes");
+            g_reset_reason_code = 3;
+            g_recovery_reset_requested = true;
+        }
+
+        lorawan_process_boot_recovery();
+        lorawan_process_recovery_reset(now);
 
         /* ── Periodic Class-C status log ── */
         if (!LoRaWANTxInProgress && (now - last_classc_log) >= CLASSC_LOG_INTERVAL_MS) {
@@ -1350,16 +2664,52 @@ void lorawan_task(void *pvParameters) {
         }
 
         /* ── TX stuck recovery ── */
+        uint32_t tx_elapsed_ms = lorawan_get_current_time_ms() -
+                                 lorawan_tx_start_time;
         if (LoRaWANTxInProgress && lorawan_tx_start_time > 0 &&
-            (now - lorawan_tx_start_time) >= LORAWAN_TX_STUCK_TIMEOUT_MS) {
-            ESP_LOGE(TAG_LORA, "TX stuck %lums — force clear", (unsigned long)(now - lorawan_tx_start_time));
-            LoRaWANTxInProgress = false; lorawan_tx_start_time = 0;
-            LoRaWANAppState = LORAWAN_STATE_IDLE;
-            LoRaWANMacProcessPending = true; LoRaMacProcess();
+            tx_elapsed_ms >= LORAWAN_TX_STUCK_TIMEOUT_MS) {
+            if (LoRaMacIsBusy()) {
+                if (!g_tx_stuck_reported) {
+                    ESP_LOGW(TAG_LORA,
+                             "TX pending for %lums; MAC remains busy, waiting for MAC completion",
+                             (unsigned long)tx_elapsed_ms);
+                    g_tx_stuck_reported = true;
+                }
+            } else {
+                ESP_LOGE(TAG_LORA, "TX completion missing after %lums while MAC is idle",
+                         (unsigned long)tx_elapsed_ms);
+                lorawan_tx_kind_t stuck_kind = g_current_tx_kind;
+                if (g_current_tx_confirmed) {
+                    g_health_state.failed_confirmed_uplinks++;
+                    lorawan_health_store();
+                    if (!g_uplink_failure_active) {
+                        g_uplink_failure_active = true;
+                        g_uplink_failure_started_ms = now;
+                    }
+                }
+                if (stuck_kind == LORAWAN_TX_HEARTBEAT) {
+                    g_heartbeat_due = false;
+                    g_heartbeat_retry_ms = now + LORAWAN_HEARTBEAT_RETRY_MS;
+                } else if (stuck_kind == LORAWAN_TX_DIAGNOSTIC) {
+                    g_diagnostics_due = false;
+                    g_diagnostics_retry_ms = now + LORAWAN_HEARTBEAT_RETRY_MS;
+                } else if (stuck_kind == LORAWAN_TX_RESET_STATUS) {
+                    motor_mark_system_reset_acknowledged(false);
+                    g_reset_phase = LORAWAN_RESET_EXECUTE;
+                    g_reset_execute_at_ms = now + 1500U;
+                }
+                g_current_tx_kind = LORAWAN_TX_NORMAL;
+                g_current_tx_confirmed = false;
+                LoRaWANTxInProgress = false;
+                lorawan_tx_start_time = 0;
+                LoRaWANAppState = LORAWAN_STATE_IDLE;
+                g_tx_stuck_reported = false;
+            }
         }
 
         /* ── Drain ACK queue ── */
-        if (!LoRaWANTxInProgress && lorawan_cmd_queue_count > 0) {
+        if (!LoRaWANTxInProgress && !LoRaMacIsBusy() &&
+            lorawan_cmd_queue_count > 0) {
             if (LoRaWANMacProcessPending) { LoRaWANMacProcessPending = false; LoRaMacProcess(); }
             uint32_t since_q = now - lorawan_cmd_response_queued_time;
             uint32_t since_r = now - lorawan_cmd_response_last_retry_time;
@@ -1378,7 +2728,8 @@ void lorawan_task(void *pvParameters) {
                  * Normal ACK responses stay CONFIRMED for reliable delivery. */
                 bool use_confirmed = !e->is_priority;
                 LoRaMacStatus_t tx = lorawan_send_uplink(e->buf, e->len,
-                                      LORAWAN_CMD_RESPONSE_PORT, use_confirmed);
+                                      LORAWAN_CMD_RESPONSE_PORT, use_confirmed,
+                                      LORAWAN_TX_NORMAL);
 
                 if (tx == LORAMAC_STATUS_OK) {
                     if (e->sends_remaining > 0) e->sends_remaining--;
@@ -1426,6 +2777,61 @@ void lorawan_task(void *pvParameters) {
             } /* end if (since_q && since_r) */
         } /* end drain ACK queue */
 
+        if (g_reset_phase == LORAWAN_RESET_IDLE &&
+            !g_recovery_reset_requested &&
+            lorawan_ready && !LoRaWANTxInProgress && !LoRaMacIsBusy() &&
+            lorawan_cmd_queue_count == 0) {
+            if (g_heartbeat_due) {
+                uint16_t sequence = g_heartbeat_waiting
+                    ? g_heartbeat_sequence
+                    : (uint16_t)(g_heartbeat_sequence + 1U);
+                uint8_t payload[64];
+                uint8_t length = lorawan_build_heartbeat(
+                    payload, sizeof(payload), sequence);
+                LoRaMacStatus_t tx = length
+                    ? lorawan_send_uplink(payload, length, LORAWAN_APP_PORT,
+                                          true, LORAWAN_TX_HEARTBEAT)
+                    : LORAMAC_STATUS_LENGTH_ERROR;
+                if (tx == LORAMAC_STATUS_OK) {
+                    if (!g_heartbeat_waiting) {
+                        g_heartbeat_sequence = sequence;
+                        g_heartbeat_waiting = true;
+                        g_heartbeat_retries = 0;
+                        g_last_heartbeat_ms = now;
+                        g_heartbeat_retry_ms = now + LORAWAN_HEARTBEAT_TIMEOUT_MS;
+                    } else {
+                        g_heartbeat_retries++;
+                        g_heartbeat_retry_ms = now +
+                            (g_heartbeat_retries < LORAWAN_HEARTBEAT_MAX_RETRIES
+                                ? LORAWAN_HEARTBEAT_RETRY_MS
+                                : LORAWAN_HEARTBEAT_TIMEOUT_MS);
+                    }
+                    g_heartbeat_due = false;
+                } else {
+                    g_heartbeat_due = false;
+                    g_heartbeat_retry_ms = now + LORAWAN_HEARTBEAT_RETRY_MS;
+                }
+            } else if (g_diagnostics_due &&
+                       (g_diagnostics_retry_ms == 0 ||
+                        (int32_t)(now - g_diagnostics_retry_ms) >= 0)) {
+                uint8_t payload[128];
+                uint8_t length = lorawan_build_diagnostic(
+                    payload, sizeof(payload), g_diagnostic_part);
+                LoRaMacStatus_t tx = length
+                    ? lorawan_send_uplink(payload, length, LORAWAN_APP_PORT,
+                                          true, LORAWAN_TX_DIAGNOSTIC)
+                    : LORAMAC_STATUS_LENGTH_ERROR;
+                if (tx == LORAMAC_STATUS_OK) {
+                    g_diagnostics_due = false;
+                    g_diagnostics_retry_ms = 0;
+                    g_last_diagnostics_uplink_ms = now;
+                } else {
+                    g_diagnostics_due = false;
+                    g_diagnostics_retry_ms = now + LORAWAN_HEARTBEAT_RETRY_MS;
+                }
+            }
+        }
+
         /* ── Periodic telemetry uplink ── */
         switch (LoRaWANAppState) {
         case LORAWAN_STATE_IDLE:
@@ -1439,15 +2845,23 @@ void lorawan_task(void *pvParameters) {
                     } else if (lorawan_cmd_queue_count > 0) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: ACK queue=%u", (unsigned)lorawan_cmd_queue_count);
                         s_last_skip_log = now;
-                    } else if ((now - LoRaWANLastUplinkTime) < LORAWAN_UPLINK_INTERVAL_MS) {
-                        ESP_LOGI(TAG_LORA, "Uplink skip: wait %lums", (unsigned long)(LORAWAN_UPLINK_INTERVAL_MS - (now - LoRaWANLastUplinkTime)));
+                    } else if ((now - LoRaWANLastUplinkTime) <
+                               g_lorawan_config.uplink_interval_ms) {
+                        ESP_LOGI(TAG_LORA, "Uplink skip: wait %lums",
+                                 (unsigned long)(g_lorawan_config.uplink_interval_ms -
+                                                 (now - LoRaWANLastUplinkTime)));
                         s_last_skip_log = now;
                     }
                 }
             }
 
-            if (!LoRaWANTxInProgress && lorawan_cmd_queue_count == 0 &&
-                (now - LoRaWANLastUplinkTime) >= LORAWAN_UPLINK_INTERVAL_MS) {
+            if (g_reset_phase == LORAWAN_RESET_IDLE &&
+                !g_recovery_reset_requested &&
+                !LoRaWANTxInProgress && !LoRaMacIsBusy() &&
+                lorawan_cmd_queue_count == 0 &&
+                !g_heartbeat_due && !g_diagnostics_due &&
+                (now - LoRaWANLastUplinkTime) >=
+                    g_lorawan_config.uplink_interval_ms) {
 
                 /* Gateway time sync piggyback */
                 bool need_ts = false;
@@ -1472,7 +2886,8 @@ void lorawan_task(void *pvParameters) {
                 int plen = lorawan_build_binary_payload(LoRaWANDataBuffer, LORAWAN_MAX_PAYLOAD_SIZE);
                 bool conf = g_gateway_time_sync_requested ? true : LORAWAN_USE_CONFIRMED;
 
-                LoRaMacStatus_t tx = lorawan_send_uplink(LoRaWANDataBuffer, plen, LORAWAN_APP_PORT, conf);
+                LoRaMacStatus_t tx = lorawan_send_uplink(LoRaWANDataBuffer, plen,
+                                      LORAWAN_APP_PORT, conf, LORAWAN_TX_NORMAL);
                 if (tx == LORAMAC_STATUS_OK) {
                     ESP_LOGI(TAG_LORA, LOG_UL "⬆ PERIODIC UPLINK  %u bytes  conf=%d  fcnt=%lu" LOG_RST,
                              (unsigned)plen, conf, (unsigned long)LoRaWANUplinkCounter);

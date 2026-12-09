@@ -1,0 +1,2 @@
+grpcio>=1.60,<2
+chirpstack-api>=4.0,<5

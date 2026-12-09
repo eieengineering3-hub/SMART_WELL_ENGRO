@@ -1,0 +1,4 @@
+chirpstack_settings.json
+downlink_commands.log*
+*.tmp
+__pycache__/

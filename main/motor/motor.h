@@ -25,6 +25,10 @@ void motor_check_current(float currentB, float currentC);
 bool motor_handle_schedule_rpc(int64_t start_time, uint32_t duration_sec);
 void motor_cancel_schedule(void);
 void motor_cancel_active_schedule(void);
+bool motor_prepare_for_system_reset(bool *was_on);
+bool motor_has_pending_system_reset(void);
+void motor_mark_system_reset_acknowledged(bool acknowledged);
+bool motor_complete_system_reset_recovery(bool safety_checks_passed);
 
 /* Legacy compatibility */
 void motor_start_auto_timer(uint32_t duration_sec);

@@ -53,6 +53,23 @@ static float g_last_current_b = 0;
 static float g_last_current_c = 0;
 
 #define NVS_MOTOR_NAMESPACE "motor_ctrl"
+#define NVS_SYSTEM_RESET_KEY "reset_state"
+#define MOTOR_RESET_MAGIC 0x4D525354UL
+
+typedef struct {
+    uint32_t magic;
+    uint8_t was_on;
+    uint8_t schedule_active;
+    uint8_t restore_acknowledged;
+    uint8_t motor_state;
+    uint32_t remaining_time_sec;
+    uint32_t total_run_time_sec;
+    int64_t schedule_start_time;
+    int64_t schedule_end_time;
+} motor_reset_snapshot_t;
+
+static motor_reset_snapshot_t g_system_reset_snapshot;
+static volatile bool g_system_reset_pending;
 
 /* NVS time backup */
 static const char *NVS_TIME_NAMESPACE = "time_backup";
@@ -120,7 +137,41 @@ void motor_save_to_nvs(void) {
     nvs_close(h);
 }
 
+static void motor_load_system_reset_snapshot(void) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_MOTOR_NAMESPACE, NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG_RTC, "Motor reset-state NVS open failed: %d", (int)err);
+        return;
+    }
+
+    size_t size = sizeof(g_system_reset_snapshot);
+    err = nvs_get_blob(h, NVS_SYSTEM_RESET_KEY, &g_system_reset_snapshot, &size);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    if (err != ESP_OK || size != sizeof(g_system_reset_snapshot) ||
+        g_system_reset_snapshot.magic != MOTOR_RESET_MAGIC) {
+        ESP_LOGE(TAG_RTC, "Motor reset-state record is invalid; refusing automatic restore");
+        memset(&g_system_reset_snapshot, 0, sizeof(g_system_reset_snapshot));
+        return;
+    }
+
+    g_system_reset_pending = true;
+}
+
 static void motor_load_from_nvs(void) {
+    if (g_system_reset_pending) {
+        g_motor_state = MOTOR_STATE_IDLE;
+        g_schedule_active = false;
+        g_remaining_time_sec = 0;
+        g_remote_intent_on = false;
+        motor_toggle_state = false;
+        motor_set_relay(false);
+        ESP_LOGW(TAG_RTC, "Recovery reset pending; holding motor OFF until safety validation");
+        return;
+    }
+
     nvs_handle_t h;
     if (nvs_open(NVS_MOTOR_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
         ESP_LOGI(TAG_RTC, "Motor NVS: no saved schedule, starting fresh");
@@ -248,6 +299,144 @@ void motor_cancel_schedule(void) {
     }
 }
 
+bool motor_prepare_for_system_reset(bool *was_on) {
+    if (!g_motor_mutex ||
+        xSemaphoreTake(g_motor_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG_RTC, "Unable to lock motor state for recovery reset");
+        return false;
+    }
+
+    motor_reset_snapshot_t snapshot = {
+        .magic = MOTOR_RESET_MAGIC,
+        .was_on = (g_motor_is_on || motor_toggle_state || relay1_state ||
+                   g_motor_state == MOTOR_STATE_RUNNING) ? 1U : 0U,
+        .schedule_active = g_schedule_active ? 1U : 0U,
+        .restore_acknowledged = 0,
+        .motor_state = (uint8_t)g_motor_state,
+        .remaining_time_sec = g_remaining_time_sec,
+        .total_run_time_sec = g_total_run_time_sec,
+        .schedule_start_time = g_schedule_start_time,
+        .schedule_end_time = g_schedule_end_time
+    };
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_MOTOR_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, NVS_SYSTEM_RESET_KEY, &snapshot, sizeof(snapshot));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        xSemaphoreGive(g_motor_mutex);
+        ESP_LOGE(TAG_RTC, "Failed to persist motor recovery state: %d", (int)err);
+        return false;
+    }
+
+    g_system_reset_snapshot = snapshot;
+    g_system_reset_pending = true;
+    motor_set_relay(false);
+    motor_toggle_state = false;
+    g_remote_intent_on = false;
+    g_schedule_active = false;
+    g_motor_state = MOTOR_STATE_IDLE;
+    g_remaining_time_sec = 0;
+    xSemaphoreGive(g_motor_mutex);
+    motor_save_to_nvs();
+
+    if (was_on) *was_on = snapshot.was_on != 0;
+    ESP_LOGW(TAG_RTC, "Motor stopped and reset recovery state saved");
+    return true;
+}
+
+bool motor_has_pending_system_reset(void) {
+    return g_system_reset_pending;
+}
+
+void motor_mark_system_reset_acknowledged(bool acknowledged) {
+    if (!g_system_reset_pending) return;
+    g_system_reset_snapshot.restore_acknowledged = acknowledged ? 1U : 0U;
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_MOTOR_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, NVS_SYSTEM_RESET_KEY, &g_system_reset_snapshot,
+                           sizeof(g_system_reset_snapshot));
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK)
+        ESP_LOGE(TAG_RTC, "Failed to persist reset acknowledgment state: %d", (int)err);
+}
+
+bool motor_complete_system_reset_recovery(bool safety_checks_passed) {
+    if (!g_system_reset_pending) return false;
+
+    if (!g_motor_mutex ||
+        xSemaphoreTake(g_motor_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG_RTC, "Unable to lock motor state for recovery completion");
+        return false;
+    }
+
+    bool restore = safety_checks_passed &&
+                   g_system_reset_snapshot.restore_acknowledged &&
+                   g_system_reset_snapshot.was_on;
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_MOTOR_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_erase_key(h, NVS_SYSTEM_RESET_KEY);
+        if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        xSemaphoreGive(g_motor_mutex);
+        ESP_LOGE(TAG_RTC, "Failed to consume motor reset recovery state: %d", (int)err);
+        return false;
+    }
+
+    g_system_reset_pending = false;
+    if (restore) {
+        if (g_system_reset_snapshot.schedule_active &&
+            g_system_reset_snapshot.remaining_time_sec > 0) {
+            time_t now = time(NULL);
+            g_schedule_active = true;
+            g_motor_state = MOTOR_STATE_RUNNING;
+            g_remaining_time_sec = g_system_reset_snapshot.remaining_time_sec;
+            g_total_run_time_sec = g_system_reset_snapshot.total_run_time_sec;
+            g_schedule_start_time = (int64_t)now;
+            g_schedule_end_time = (int64_t)now + g_remaining_time_sec;
+        } else {
+            g_schedule_active = false;
+            g_motor_state = MOTOR_STATE_IDLE;
+            g_remaining_time_sec = 0;
+        }
+        motor_toggle_state = true;
+        g_remote_intent_on = true;
+        relay1_state = true;
+        motor_set_relay(true);
+    } else {
+        g_schedule_active = false;
+        g_motor_state = MOTOR_STATE_IDLE;
+        g_remaining_time_sec = 0;
+        g_remote_intent_on = false;
+        motor_toggle_state = false;
+        motor_set_relay(false);
+    }
+    xSemaphoreGive(g_motor_mutex);
+
+    if (restore) {
+        lorawan_set_remote_pending(true);
+        energy_tracking_start();
+    } else {
+        lorawan_set_remote_pending(false);
+    }
+    motor_save_to_nvs();
+    memset(&g_system_reset_snapshot, 0, sizeof(g_system_reset_snapshot));
+    ESP_LOGI(TAG_RTC, "Recovery complete; motor restore=%s", restore ? "yes" : "no");
+    return restore;
+}
+
 /* ── Motor current check (power failure detection) ───────────── */
 
 void motor_check_current(float currentB, float currentC) {
@@ -280,6 +469,11 @@ void motor_check_current(float currentB, float currentC) {
 
 static void motor_update_state_machine(void) {
     if (g_motor_mutex && xSemaphoreTake(g_motor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (g_system_reset_pending) {
+            xSemaphoreGive(g_motor_mutex);
+            return;
+        }
+
         time_t now = time(NULL);
         motor_state_t prev = g_motor_state;
 
@@ -465,6 +659,7 @@ void motor_control_init(void) {
         ESP_LOGE(TAG_RTC, "Failed to create motor mutex");
         return;
     }
+    motor_load_system_reset_snapshot();
     motor_load_from_nvs();
     ESP_LOGI(TAG_RTC, "Motor control initialized: state=%s, schedule=%s",
              motor_state_to_string(g_motor_state), g_schedule_active ? "active" : "none");

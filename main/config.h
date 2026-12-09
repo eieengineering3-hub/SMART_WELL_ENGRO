@@ -54,7 +54,9 @@
 #define LORAWAN_UPLINK_INTERVAL_MS      60000
 #define LORAWAN_LINK_CHECK_INTERVAL     3
 #define LORAWAN_APP_PORT                2
-#define LORAWAN_USE_CONFIRMED           false
+#define LORAWAN_USE_CONFIRMED           true
+/* Includes the first on-air transmission. */
+#define LORAWAN_CONFIRMED_UPLINK_ATTEMPTS 3U
 #define LORAWAN_MAX_PAYLOAD_SIZE        222
 #define LORAWAN_BINARY_PAYLOAD_SIZE     73
 
@@ -75,7 +77,8 @@
 #define LORAWAN_ACK_REPEAT_DELAY_MS     1500
 
 /* TX stuck detection */
-#define LORAWAN_TX_STUCK_TIMEOUT_MS     5000
+/* Allow Class B/C MAC response windows and retransmission scheduling to finish. */
+#define LORAWAN_TX_STUCK_TIMEOUT_MS     15000
 
 /* ============================================================================
  * THINGSBOARD / MQTT CONFIGURATION

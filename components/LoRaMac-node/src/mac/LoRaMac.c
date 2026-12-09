@@ -183,6 +183,10 @@ typedef struct sLoRaMacCtx
      */
     uint8_t ChannelsNbTransCounter;
     /*
+     * Maximum transmissions for the current confirmed uplink.
+     */
+    uint8_t ConfirmedUplinkNbTrials;
+    /*
      * Indicates if the AckTimeout timer has expired or not
      */
     bool RetransmitTimeoutRetry;
@@ -3757,7 +3761,7 @@ static bool CheckRetransConfirmedUplink( void )
 {
     // Verify, if the max number of retransmissions have been reached
     if( CheckRetrans( MacCtx.ChannelsNbTransCounter,
-                      Nvm.MacGroup2.MacParams.ChannelsNbTrans ) == true )
+                      MacCtx.ConfirmedUplinkNbTrials ) == true )
     {
         return true;
     }
@@ -5610,6 +5614,7 @@ LoRaMacStatus_t LoRaMacMcpsRequest( McpsReq_t* mcpsRequest )
     }
 
     McpsReq_t request = *mcpsRequest;
+    bool confirmedRequest = request.Type == MCPS_CONFIRMED;
 
     macHdr.Value = 0;
     memset1( ( uint8_t* ) &MacCtx.McpsConfirm, 0, sizeof( MacCtx.McpsConfirm ) );
@@ -5640,6 +5645,13 @@ LoRaMacStatus_t LoRaMacMcpsRequest( McpsReq_t* mcpsRequest )
         }
         case MCPS_CONFIRMED:
         {
+            uint8_t nbTrials = confirmedRequest
+                ? request.Req.Confirmed.NbTrials : 1U;
+            if( ( nbTrials == 0 ) || ( nbTrials > MAX_ACK_RETRIES ) )
+            {
+                return LORAMAC_STATUS_PARAMETER_INVALID;
+            }
+            MacCtx.ConfirmedUplinkNbTrials = nbTrials;
             readyToSend = true;
 
             macHdr.Bits.MType = FRAME_TYPE_DATA_CONFIRMED_UP;

@@ -904,6 +904,11 @@ typedef struct sMcpsReqConfirmed
      * Uplink datarate, if ADR is off
      */
     int8_t Datarate;
+    /*!
+     * Maximum number of transmissions to obtain an acknowledge, including
+     * the initial transmission.
+     */
+    uint8_t NbTrials;
 }McpsReqConfirmed_t;
 
 /*!
