@@ -1,0 +1,80 @@
+menu "Application Configuration"
+    # PPPoS modem config removed intentionally.
+
+    config APP_DISABLE_ALL_LOGS
+        bool "Disable all application logs"
+        default n
+        help
+            Disable ESP-IDF application logs at runtime. Select this to silence
+            application log output; bootloader logs emitted before app_main are
+            not affected. LoRaWAN downlink diagnostics can be enabled separately.
+
+    config LORAWAN_DOWNLINK_LOGS
+        bool "Enable LoRaWAN downlink diagnostic logs"
+        default n
+        help
+            Log raw downlink bytes, decoded commands, actions, and queued
+            responses. When all application logs are disabled, this option
+            enables only these downlink diagnostic logs.
+
+    menu "ThingsBoard MQTT"
+        config TB_SERVER
+            string "ThingsBoard server hostname"
+            default "mqtt.thingsboard.cloud"
+            help
+                ThingsBoard MQTT broker host (no scheme). Example: mqtt.my-tenant.cloud
+
+        config TB_PORT
+            int "ThingsBoard MQTT port"
+            range 1 65535
+            default 1883
+            help
+                MQTT port. Use 1883 for non-TLS, 8883 for TLS.
+
+        config TB_TOKEN
+            string "Device access token"
+            default "REPLACE_ME"
+            help
+                ThingsBoard device access token (used as MQTT username).
+    endmenu
+endmenu
+
+menu "Network"
+    config NET_STATIC_IP_FALLBACK
+        bool "Enable static IP fallback if DHCP fails"
+        default n
+        help
+            If enabled, after a timeout waiting for DHCP on Ethernet, the app will
+            configure a static IPv4 address and proceed to start MQTT.
+
+    config NET_DHCP_TIMEOUT_MS
+        int "DHCP wait timeout (ms) before fallback"
+        range 1000 60000
+        default 15000
+        depends on NET_STATIC_IP_FALLBACK
+
+    config NET_STATIC_IP
+        string "Static IPv4 address"
+        default "192.168.1.50"
+        depends on NET_STATIC_IP_FALLBACK
+
+    config NET_STATIC_NETMASK
+        string "Static IPv4 netmask"
+        default "255.255.255.0"
+        depends on NET_STATIC_IP_FALLBACK
+
+    config NET_STATIC_GW
+        string "Static IPv4 gateway"
+        default "192.168.1.1"
+        depends on NET_STATIC_IP_FALLBACK
+
+    config NET_STATIC_DNS1
+        string "Primary DNS server"
+        default "8.8.8.8"
+        depends on NET_STATIC_IP_FALLBACK
+
+    config NET_STATIC_DNS2
+        string "Secondary DNS server"
+        default "1.1.1.1"
+        depends on NET_STATIC_IP_FALLBACK
+endmenu

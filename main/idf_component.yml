@@ -1,0 +1,5 @@
+dependencies:
+  idf: ">=5.0"
+  espressif/led_strip: "^3.0.3"
+  espressif/cjson: ">=1.7.14"
+  espressif/mqtt: ">=1.0.0"
