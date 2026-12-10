@@ -1,0 +1,2 @@
+--flash-mode dio --flash-freq 80m --flash-size detect
+0x20000 ESP_IDF_FINA_PROJECT_CODE.bin

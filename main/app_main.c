@@ -17,6 +17,7 @@
 #include "atm90e32/ATM90E32.h"
 #include "drivers/spi_diag.h"
 #include "drivers/ds18b20.h"
+#include "fuota/fuota.h"
 
 #include <math.h>
 #include <string.h>
@@ -224,6 +225,8 @@ void app_main(void) {
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+
+    ESP_ERROR_CHECK(fuota_boot_guard_init());
 
     /* ── Boot POST — tests NVS, I2C/RTC, relays, buzzer, SRAM ── */
     run_boot_post();

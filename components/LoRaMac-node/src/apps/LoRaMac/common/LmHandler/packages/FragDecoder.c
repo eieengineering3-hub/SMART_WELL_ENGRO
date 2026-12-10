@@ -274,19 +274,15 @@ void FragDecoderInit( uint16_t fragNb, uint8_t fragSize, uint8_t *file, uint32_t
        FragDecoder.MatrixM2B[i] = 0xFF;
     }
     
-    // Initialize final uncoded data buffer ( FRAG_MAX_NB * FRAG_MAX_SIZE )
+    // The file-backed receiver erases its destination before initializing the
+    // decoder. Avoid issuing one flash write per byte here.
+#if( FRAG_DECODER_FILE_HANDLING_NEW_API == 0 )
+    // Initialize the in-memory file buffer.
     for( uint32_t i = 0; i < ( fragNb * fragSize ); i++ )
     {
-#if( FRAG_DECODER_FILE_HANDLING_NEW_API == 1 )
-        if( ( FragDecoder.Callbacks != NULL ) && ( FragDecoder.Callbacks->FragDecoderWrite != NULL ) )
-        {
-            uint8_t buffer[1] = { 0xFF };
-            FragDecoder.Callbacks->FragDecoderWrite( i, buffer, 1 );
-        }
-#else
         FragDecoder.File[i] = 0xFF;
-#endif
     }
+#endif
     FragDecoder.Status.FragNbLost = 0;
     FragDecoder.Status.FragNbLastRx = 0;
 }

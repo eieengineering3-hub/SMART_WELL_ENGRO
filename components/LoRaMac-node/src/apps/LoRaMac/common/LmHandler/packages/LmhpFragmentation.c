@@ -373,6 +373,16 @@ static void LmhpFragmentationOnMcpsIndication( McpsIndication_t *mcpsIndication 
                     status |= 0x04; // FragSession index not supported
                 }
 
+                if( ( status & 0x0F ) == 0 &&
+                    LmhpFragmentationParams->OnSessionSetup != NULL &&
+                    !LmhpFragmentationParams->OnSessionSetup(
+                        fragSessionData.FragGroupData.FragNb,
+                        fragSessionData.FragGroupData.FragSize,
+                        fragSessionData.FragGroupData.Padding ) )
+                {
+                    status |= 0x02; // Not enough storage
+                }
+
                 // Descriptor is not really defined in the specification
                 // Not clear how to handle this.
                 // Currently the descriptor is always correct
@@ -470,14 +480,15 @@ static void LmhpFragmentationOnMcpsIndication( McpsIndication_t *mcpsIndication 
                 if( FragSessionData[fragIndex].FragDecoderProcessStatus >= 0 )
                 {
                     // Fragmentation successfully done
+                    int32_t completedStatus = FragSessionData[fragIndex].FragDecoderProcessStatus;
                     FragSessionData[fragIndex].FragDecoderProcessStatus = FRAG_SESSION_NOT_STARTED;
                     if( LmhpFragmentationParams->OnDone != NULL )
                     {
 #if( FRAG_DECODER_FILE_HANDLING_NEW_API == 1 )
-                        LmhpFragmentationParams->OnDone( FragSessionData[fragIndex].FragDecoderProcessStatus,
+                        LmhpFragmentationParams->OnDone( completedStatus,
                                                         ( FragSessionData[fragIndex].FragGroupData.FragNb * FragSessionData[fragIndex].FragGroupData.FragSize ) - FragSessionData[fragIndex].FragGroupData.Padding );
 #else
-                        LmhpFragmentationParams->OnDone( FragSessionData[fragIndex].FragDecoderProcessStatus,
+                        LmhpFragmentationParams->OnDone( completedStatus,
                                                         LmhpFragmentationParams->Buffer,
                                                         ( FragSessionData[fragIndex].FragGroupData.FragNb * FragSessionData[fragIndex].FragGroupData.FragSize ) - FragSessionData[fragIndex].FragGroupData.Padding );
 #endif

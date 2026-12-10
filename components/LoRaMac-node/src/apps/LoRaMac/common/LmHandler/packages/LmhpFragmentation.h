@@ -30,6 +30,7 @@ extern "C" {
 #include "LmHandlerTypes.h"
 #include "LmhPackage.h"
 #include "FragDecoder.h"
+#include <stdbool.h>
 
 /*!
  * Fragmentation data block transport package identifier.
@@ -43,6 +44,7 @@ extern "C" {
  */
 typedef struct LmhpFragmentationParams_s
 {
+    bool ( *OnSessionSetup )( uint16_t fragNb, uint8_t fragSize, uint8_t padding );
 #if( FRAG_DECODER_FILE_HANDLING_NEW_API == 1 )
     /*!
      * FragDecoder Write/Read function callbacks

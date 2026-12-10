@@ -40,7 +40,7 @@ extern "C" {
  *
  * \remark This parameter has an impact on the memory footprint.
  */
-#define FRAG_MAX_NB                                 21
+#define FRAG_MAX_NB                                 21000
 
 /*!
  * Maximum fragment size that can be handled.

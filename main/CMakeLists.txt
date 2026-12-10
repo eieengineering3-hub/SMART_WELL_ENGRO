@@ -12,6 +12,8 @@ idf_component_register(
         "atm90e32/ATM90E32.c"
         "drivers/spi_diag.c"
         "drivers/ds18b20.c"
+        "fuota/fuota.c"
+        "fuota/patch_storage.c"
     INCLUDE_DIRS
         "."
         "led"
@@ -24,6 +26,7 @@ idf_component_register(
         "lorawan"
         "atm90e32"
         "drivers"
+        "fuota"
     REQUIRES
         esp_driver_gpio
         esp_driver_spi
@@ -43,5 +46,7 @@ idf_component_register(
         esp_event
         mbedtls
         esp_psram
+        esp_delta_ota
+        app_update
         # esp_eth
 )

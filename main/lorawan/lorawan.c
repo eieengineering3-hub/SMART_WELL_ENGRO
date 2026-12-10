@@ -18,6 +18,7 @@
 #include "led/led.h"
 #include "atm90e32/ATM90E32.h"
 #include "drivers/spi_diag.h"
+#include "fuota/fuota.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -43,9 +44,11 @@
 #include "board-config.h"
 #include "LoRaMac.h"
 #include "LoRaMacCrypto.h"
+#include "LmHandler.h"
 #include "Region.h"
 #include "Commissioning.h"
 #include "radio.h"
+#include "sx126x.h"
 
 static const char *TAG_LORA = "LoRaWAN";
 #define TAG_DOWNLINK "LORA_DL"
@@ -283,6 +286,12 @@ static volatile bool LoRaWANMacProcessPending = false;
 static volatile bool LoRaWANTxInProgress      = false;
 volatile bool lorawan_ready = false;
 static uint32_t lorawan_next_join_attempt_ms = 0;
+
+bool LmHandlerIsBusy(void)
+{
+    return !lorawan_ready || LoRaMacIsBusy() || LoRaWANTxInProgress ||
+           LoRaWANAppState != LORAWAN_STATE_IDLE;
+}
 
 /* ══════════════════════════════════════════════════════════════
  *  COMMAND-RESPONSE RING BUFFER
@@ -1395,6 +1404,7 @@ static void LoRaWAN_OnMacProcessNotify(void) { LoRaWANMacProcessPending = true; 
 static void LoRaWAN_McpsConfirm(McpsConfirm_t *c) {
     LoRaWANTxInProgress = false;
     g_tx_stuck_reported = false;
+    fuota_lorawan_on_mcps_confirm(c);
 
     /* Green flash = TX confirmed OK */
     led_event_flash(0, 50, 0, 500);
@@ -1413,6 +1423,9 @@ static void LoRaWAN_McpsConfirm(McpsConfirm_t *c) {
     g_current_tx_confirmed = false;
 
     if (was_confirmed && c->AckReceived) {
+        if (c->Status == LORAMAC_EVENT_INFO_STATUS_OK) {
+            fuota_mark_confirmed_uplink_ack();
+        }
         g_uplink_failure_active = false;
         g_uplink_failure_started_ms = 0;
         if (tx_kind == LORAWAN_TX_DIAGNOSTIC) {
@@ -1484,6 +1497,11 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 #endif
 
     if (ind->BufferSize == 0 || !ind->Buffer) return;
+
+    fuota_lorawan_on_mcps_indication(ind);
+    if (ind->Port == 200 || ind->Port == 201 || ind->Port == 202) {
+        return;
+    }
 
     switch (ind->Port) {
     case LORAWAN_PROVISIONING_PORT:
@@ -1915,6 +1933,7 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
 
 /* ── MlmeConfirm (link-check / DeviceTimeAns) ──────────────── */
 static void LoRaWAN_MlmeConfirm(MlmeConfirm_t *c) {
+    fuota_lorawan_on_mlme_confirm(c);
     switch (c->MlmeRequest) {
     case MLME_JOIN:
         if (c->Status == LORAMAC_EVENT_INFO_STATUS_OK) {
@@ -1981,7 +2000,9 @@ static void LoRaWAN_MlmeConfirm(MlmeConfirm_t *c) {
     }
 }
 
-static void LoRaWAN_MlmeIndication(MlmeIndication_t *m) { (void)m; }
+static void LoRaWAN_MlmeIndication(MlmeIndication_t *m) {
+    fuota_lorawan_on_mlme_indication(m);
+}
 
 /* ══════════════════════════════════════════════════════════════
  *  SEND UPLINK
@@ -2107,6 +2128,47 @@ static LoRaMacStatus_t lorawan_send_uplink(uint8_t *data, uint8_t size,
         ESP_LOGE(TAG_LORA, LOG_UL "⬆ TX FAILED: %s" LOG_RST, lorawan_status_to_string(s));
     }
     return s;
+}
+
+LoRaMacStatus_t lorawan_send_fuota_payload(uint8_t port, uint8_t *data,
+                                           uint8_t size, bool confirmed) {
+    if (!lorawan_ready) return LORAMAC_STATUS_NO_NETWORK_JOINED;
+    if (size > 0 && data == NULL) return LORAMAC_STATUS_PARAMETER_INVALID;
+    if (LoRaWANTxInProgress) return LORAMAC_STATUS_BUSY;
+
+    LoRaMacTxInfo_t tx_info;
+    uint8_t tx_datarate;
+    LoRaMacStatus_t status = lorawan_query_tx_possible(
+        size, &tx_info, &tx_datarate);
+    if (status != LORAMAC_STATUS_OK) {
+        return status;
+    }
+
+    McpsReq_t request = {0};
+    if (confirmed) {
+        request.Type = MCPS_CONFIRMED;
+        request.Req.Confirmed.fPort = port;
+        request.Req.Confirmed.fBuffer = data;
+        request.Req.Confirmed.fBufferSize = size;
+        request.Req.Confirmed.Datarate = tx_datarate;
+        request.Req.Confirmed.NbTrials = LORAWAN_CONFIRMED_UPLINK_ATTEMPTS;
+    } else {
+        request.Type = MCPS_UNCONFIRMED;
+        request.Req.Unconfirmed.fPort = port;
+        request.Req.Unconfirmed.fBuffer = data;
+        request.Req.Unconfirmed.fBufferSize = size;
+        request.Req.Unconfirmed.Datarate = tx_datarate;
+    }
+
+    status = LoRaMacMcpsRequest(&request);
+    if (status == LORAMAC_STATUS_OK) {
+        g_current_tx_kind = LORAWAN_TX_NORMAL;
+        g_current_tx_confirmed = confirmed;
+        LoRaWANTxInProgress = true;
+        lorawan_tx_start_time = lorawan_get_current_time_ms();
+        LoRaWANAppState = LORAWAN_STATE_TX_PENDING;
+    }
+    return status;
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -2400,6 +2462,21 @@ void lorawan_task(void *pvParameters) {
         vTaskDelete(NULL); return;
     }
     LoRaMacStart();
+    esp_err_t fuota_err = fuota_lorawan_init();
+    if (fuota_err != ESP_OK) {
+        ESP_LOGE(TAG_LORA, "FUOTA initialization failed: %s",
+                 esp_err_to_name(fuota_err));
+    }
+
+    RadioStatus_t sx_status = SX126xGetStatus();
+    if (sx_status.Value != 0 && sx_status.Value != 0xFF) {
+        fuota_mark_radio_ready();
+        ESP_LOGI(TAG_LORA, "SX1262 GetStatus self-test passed (0x%02X)",
+                 sx_status.Value);
+    } else {
+        ESP_LOGE(TAG_LORA, "SX1262 GetStatus self-test failed (0x%02X)",
+                 sx_status.Value);
+    }
 
     /* ── Activation parameters ── */
     MibRequestConfirm_t mib;
@@ -2578,6 +2655,7 @@ void lorawan_task(void *pvParameters) {
             if (Radio.IrqProcess) Radio.IrqProcess();
             if (LoRaWANMacProcessPending) { LoRaWANMacProcessPending = false; LoRaMacProcess(); }
         }
+        fuota_lorawan_process();
 
         uint32_t now = lorawan_get_current_time_ms();
 

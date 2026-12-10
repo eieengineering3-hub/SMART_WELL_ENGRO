@@ -40,6 +40,10 @@ idf_component_register(
         "src/peripherals/soft-se/cmac.c"
         "src/peripherals/soft-se/soft-se.c"
         "src/peripherals/soft-se/soft-se-hal.c"
+        "src/apps/LoRaMac/common/LmHandler/packages/LmhpClockSync.c"
+        "src/apps/LoRaMac/common/LmHandler/packages/LmhpRemoteMcastSetup.c"
+        "src/apps/LoRaMac/common/LmHandler/packages/LmhpFragmentation.c"
+        "src/apps/LoRaMac/common/LmHandler/packages/FragDecoder.c"
     INCLUDE_DIRS 
         "src"
         "src/mac"
@@ -49,6 +53,8 @@ idf_component_register(
         "src/system"
         "src/boards"
         "src/peripherals/soft-se"
+        "src/apps/LoRaMac/common/LmHandler"
+        "src/apps/LoRaMac/common/LmHandler/packages"
     REQUIRES mbedtls lorawan_esp32
 )
 

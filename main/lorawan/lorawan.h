@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "LoRaMac.h"
 
 /* Flag: LoRaWAN is initialised and can send */
 extern volatile bool lorawan_ready;
@@ -92,6 +93,10 @@ void lorawan_force_immediate_telemetry(void);
  * Use lorawan_force_immediate_telemetry_n(2) after motor events
  * to guarantee the server receives at least two full sensor snapshots. */
 void lorawan_force_immediate_telemetry_n(uint8_t count);
+
+/* Sends a FUOTA package reply through the active LoRaMac instance. */
+LoRaMacStatus_t lorawan_send_fuota_payload(uint8_t port, uint8_t *data,
+                                           uint8_t size, bool confirmed);
 
 /* The main LoRaWAN FreeRTOS task  (priority 8, 8192 stack). */
 void lorawan_task(void *pvParameters);

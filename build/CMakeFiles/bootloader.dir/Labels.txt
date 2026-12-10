@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+F:/EIE Projects/SmartWell/New folder (2)/build/CMakeFiles/bootloader
+F:/EIE Projects/SmartWell/New folder (2)/build/CMakeFiles/bootloader.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/CMakeFiles/bootloader-complete.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule
