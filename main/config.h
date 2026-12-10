@@ -56,7 +56,7 @@
 #define LORAWAN_APP_PORT                2
 #define LORAWAN_USE_CONFIRMED           true
 /* Includes the first on-air transmission. */
-#define LORAWAN_CONFIRMED_UPLINK_ATTEMPTS 3U
+#define LORAWAN_CONFIRMED_UPLINK_ATTEMPTS 2U
 #define LORAWAN_MAX_PAYLOAD_SIZE        222
 #define LORAWAN_BINARY_PAYLOAD_SIZE     73
 

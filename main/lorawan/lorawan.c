@@ -68,29 +68,29 @@ static const char *TAG_LORA = "LoRaWAN";
  * ══════════════════════════════════════════════════════════════ */
 #define LORAWAN_DEFAULT_USE_OTAA 1
 
-static uint32_t LoRaDevAddr = 0x00718BD6;
+static uint32_t LoRaDevAddr = 0x00d58333;
 
 static uint8_t LoRaNwkSKey[] = {
-    0xfb,0x56,0xfd,0xcd,0x4f,0xed,0x0d,0x7f,
-    0x93,0x2d,0x79,0x3a,0x74,0x01,0xbc,0xdb
+    0x51,0x73,0x6f,0xfe,0x4e,0x77,0x04,0x05,
+    0xa1,0x2c,0x4c,0x49,0x63,0xc4,0x8d,0x9e
 };
 
 static uint8_t LoRaAppSKey[] = {
-    0x53,0xdb,0xa1,0x7c,0x70,0x6b,0x80,0x52,
-    0x84,0x31,0x2f,0xee,0x1d,0xb1,0x34,0x00
+    0xb6,0x21,0x09,0x4d,0x72,0xcc,0x65,0x5c,
+    0xf7,0x38,0x10,0x7d,0x69,0xcd,0x18,0x2f
 };
 
 static uint8_t LoRaDevEui[] = {
-    0x8a,0xd7,0x9a,0xf0,0x72,0x54,0xc6,0xc6
+    0xc7,0xb5,0x35,0x7d,0x73,0x0f,0x28,0x52
 };
 
-static uint8_t LoRaJoinEui[] = {0x70, 0xB3, 0xD5, 0x7E, 0xD0, 0x05, 0xB1, 0x23};
+static uint8_t LoRaJoinEui[] = {0xc7,0xb5,0x35,0x7d,0x73,0x0f,0x28,0x52};
 static uint8_t LoRaAppKey[] = {
-    0xd6, 0x3b, 0x80, 0x83, 0x6e, 0x99, 0x81, 0xd3,
-    0xb9, 0xb6, 0x09, 0x67, 0xca, 0x1d, 0xd4, 0x2d
+    0x5e, 0xd5, 0xe4, 0xdd, 0x97, 0x1d, 0x03, 0x1a,
+    0xbd, 0xff, 0x7c, 0x0d, 0x81, 0xd4, 0x62, 0x5a
 };
 
-#define LORAWAN_CFG_MAGIC             0x4C574346UL
+#define LORAWAN_CFG_MAGIC             0x4C574347UL
 #define LORAWAN_CFG_VERSION           1U
 #define LORAWAN_RX2_FREQUENCY_HZ      923200000U
 #define LORAWAN_LEGACY_RX2_FREQUENCY_HZ 923300000U
@@ -124,7 +124,7 @@ typedef struct {
     uint16_t reserved;
     uint32_t uplink_interval_ms;
     uint32_t diagnostics_interval_ms;
-    uint32_t uplink_frequencies[3];
+    uint32_t uplink_frequencies[8];
     uint32_t rx2_frequency;
     uint8_t rx2_datarate;
     uint8_t reserved_tail[3];
@@ -216,9 +216,62 @@ static bool g_motor_reset_prepared;
 static bool g_boot_recovery_pending;
 static bool g_diagnostic_report_pending;
 
-static const uint32_t LORAWAN_ALLOWED_CHANNELS[3] = {
-    923500000U, 923400000U, 923200000U
+#define LORAWAN_NUM_ALLOWED_CHANNELS 8U
+
+static const uint32_t LORAWAN_ALLOWED_CHANNELS[LORAWAN_NUM_ALLOWED_CHANNELS] = {
+    923500000U, /* Ch 0: AS923 Default 1 */
+    923400000U, /* Ch 1: AS923 Default 2 */
+    923200000U, /* Ch 2: RX2 / Multicast */
+    923700000U, /* Ch 3 */
+    924200000U, /* Ch 4 */
+    924400000U, /* Ch 5 */
+    924600000U, /* Ch 6 */
+    924800000U  /* Ch 7 */
 };
+
+static bool lorawan_apply_uplink_channel_mask(const uint32_t *frequencies,
+                                               size_t frequency_count)
+{
+    uint16_t channels_mask = 0;
+
+    for (size_t i = 0; i < frequency_count; i++) {
+        if (frequencies[i] == 0) continue;
+        bool found = false;
+        for (uint8_t ch_idx = 0; ch_idx < LORAWAN_NUM_ALLOWED_CHANNELS; ch_idx++) {
+            if (frequencies[i] == LORAWAN_ALLOWED_CHANNELS[ch_idx]) {
+                channels_mask |= (uint16_t)(1U << ch_idx);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+
+    MibRequestConfirm_t mib = {0};
+    mib.Type = MIB_CHANNELS_MASK;
+    mib.Param.ChannelsMask = &channels_mask;
+    LoRaMacStatus_t status = LoRaMacMibSetRequestConfirm(&mib);
+    if (status != LORAMAC_STATUS_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to apply uplink channel mask 0x%04X: %s",
+                 (unsigned)channels_mask, lorawan_status_to_string(status));
+        return false;
+    }
+
+    mib.Type = MIB_CHANNELS_DEFAULT_MASK;
+    mib.Param.ChannelsDefaultMask = &channels_mask;
+    status = LoRaMacMibSetRequestConfirm(&mib);
+    if (status != LORAMAC_STATUS_OK) {
+        ESP_LOGE(TAG_LORA, "Failed to apply default uplink channel mask 0x%04X: %s",
+                 (unsigned)channels_mask, lorawan_status_to_string(status));
+        return false;
+    }
+
+    ESP_LOGI(TAG_LORA, "Uplink channel mask applied: 0x%04X",
+             (unsigned)channels_mask);
+    return true;
+}
 
 static void lorawan_config_set_defaults(lorawan_runtime_config_t *config) {
     memset(config, 0, sizeof(*config));
@@ -251,27 +304,27 @@ static bool lorawan_config_is_valid(const lorawan_runtime_config_t *config) {
         config->diagnostics_interval_ms > LORAWAN_MAX_UPLINK_INTERVAL_MS) {
         return false;
     }
-    if (config->uplink_frequencies[0] != LORAWAN_ALLOWED_CHANNELS[0] ||
-        config->uplink_frequencies[1] != LORAWAN_ALLOWED_CHANNELS[1]) {
-        return false;
-    }
-
-    for (size_t i = 0; i < 3; i++) {
+    uint32_t enabled_channel_count = 0;
+    for (size_t i = 0; i < LORAWAN_NUM_ALLOWED_CHANNELS; i++) {
+        uint32_t frequency = config->uplink_frequencies[i];
+        if (frequency == 0) continue;
+        enabled_channel_count++;
         bool allowed = false;
-        for (size_t j = 0; j < 3; j++) {
-            if (config->uplink_frequencies[i] == LORAWAN_ALLOWED_CHANNELS[j]) {
+        for (size_t j = 0; j < LORAWAN_NUM_ALLOWED_CHANNELS; j++) {
+            if (frequency == LORAWAN_ALLOWED_CHANNELS[j]) {
                 allowed = true;
                 break;
             }
         }
         if (!allowed) return false;
-        for (size_t j = i + 1; j < 3; j++) {
-            if (config->uplink_frequencies[i] == config->uplink_frequencies[j]) {
+        for (size_t j = i + 1; j < LORAWAN_NUM_ALLOWED_CHANNELS; j++) {
+            if (config->uplink_frequencies[j] != 0 &&
+                frequency == config->uplink_frequencies[j]) {
                 return false;
             }
         }
     }
-    return true;
+    return enabled_channel_count > 0;
 }
 /* ══════════════════════════════════════════════════════════════
  *  APPLICATION STATE
@@ -1232,8 +1285,15 @@ static uint8_t lorawan_config_set_parameter(uint8_t parameter_id,
     case PARAM_UPLINK_CHANNELS:
         if (length != sizeof(g_staged_config.uplink_frequencies))
             return PROVISION_RESULT_INVALID_VALUE;
-        for (size_t i = 0; i < 3; i++)
-            g_staged_config.uplink_frequencies[i] = lorawan_read_u32_le(value + i * 4);
+        uint32_t enabled_channel_count = 0;
+        for (size_t i = 0; i < LORAWAN_NUM_ALLOWED_CHANNELS; i++) {
+            uint32_t frequency = lorawan_read_u32_le(value + i * 4);
+            g_staged_config.uplink_frequencies[i] = frequency;
+            if (frequency != 0) enabled_channel_count++;
+        }
+        if (enabled_channel_count == 0) {
+            return PROVISION_RESULT_INVALID_VALUE;
+        }
         break;
     case PARAM_RX2_CONFIGURATION:
         if (length != 5) return PROVISION_RESULT_INVALID_VALUE;
@@ -2261,10 +2321,15 @@ static uint8_t lorawan_build_diagnostic(uint8_t *buffer, size_t capacity,
                           (unsigned long)rxc_frequency, (unsigned)rxc_datarate);
     } else if (part == 5) {
         length = snprintf((char *)buffer, capacity,
-                          "{\"t\":\"c\",\"v\":[%lu,%lu,%lu]}",
+                          "{\"t\":\"c\",\"v\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu]}",
                           (unsigned long)(g_lorawan_config.uplink_frequencies[0] / 1000U),
                           (unsigned long)(g_lorawan_config.uplink_frequencies[1] / 1000U),
-                          (unsigned long)(g_lorawan_config.uplink_frequencies[2] / 1000U));
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[2] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[3] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[4] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[5] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[6] / 1000U),
+                          (unsigned long)(g_lorawan_config.uplink_frequencies[7] / 1000U));
     } else {
         return 0;
     }
@@ -2555,7 +2620,7 @@ void lorawan_task(void *pvParameters) {
 
     mib.Type = MIB_PUBLIC_NETWORK; mib.Param.EnablePublicNetwork = true; LoRaMacMibSetRequestConfirm(&mib);
     mib.Type = MIB_CHANNELS_DEFAULT_TX_POWER; mib.Param.ChannelsDefaultTxPower = TX_POWER_0; LoRaMacMibSetRequestConfirm(&mib);
-    mib.Type = MIB_SYSTEM_MAX_RX_ERROR; mib.Param.SystemMaxRxError = 50; LoRaMacMibSetRequestConfirm(&mib);
+    mib.Type = MIB_SYSTEM_MAX_RX_ERROR; mib.Param.SystemMaxRxError = 100; LoRaMacMibSetRequestConfirm(&mib);
 
     /* RX2 / RXC channels — 923.2 MHz DR2 */
     mib.Type = MIB_RX2_CHANNEL;
@@ -2576,25 +2641,35 @@ void lorawan_task(void *pvParameters) {
     LoRaMacMibSetRequestConfirm(&mib);
 
     /* ── Uplink channel plan ──────────────────────────────────────────────
-     * The AS923 defaults provide 923.5 and 923.4 MHz; add the server's
-     * remaining 923.2 MHz channel as channel 2. */
-    {
-        ChannelParams_t ch;
+     * AS923 provides Ch 0 and Ch 1 by default. Register Ch 2..7 so uplinks
+     * and RX1 downlinks can hop across all eight gateway frequencies. */
+    for (uint8_t ch_idx = 2; ch_idx < LORAWAN_NUM_ALLOWED_CHANNELS; ch_idx++) {
+        ChannelParams_t ch = {0};
         ch.Rx1Frequency = 0;
         ch.DrRange.Fields.Min = DR_0;
         ch.DrRange.Fields.Max = DR_5;
         ch.Band = 0;
-        ch.Frequency = g_lorawan_config.uplink_frequencies[2];
+        ch.Frequency = LORAWAN_ALLOWED_CHANNELS[ch_idx];
 
-        LoRaMacStatus_t cs = LoRaMacChannelAdd(2, ch);
+        LoRaMacStatus_t cs = LoRaMacChannelAdd(ch_idx, ch);
         if (cs != LORAMAC_STATUS_OK) {
-            ESP_LOGE(TAG_LORA, "Failed to configure uplink channel 2: %s",
+            ESP_LOGE(TAG_LORA, "Failed to configure uplink channel %u (%lu Hz): %s",
+                     (unsigned)ch_idx, (unsigned long)ch.Frequency,
                      lorawan_status_to_string(cs));
             vTaskDelete(NULL);
             return;
         }
-        ESP_LOGI(TAG_LORA, "Uplink channel 2: %lu Hz",
-                 (unsigned long)ch.Frequency);
+        ESP_LOGI(TAG_LORA, "Uplink channel %u: %lu Hz",
+                 (unsigned)ch_idx, (unsigned long)ch.Frequency);
+    }
+
+    if (!lorawan_apply_uplink_channel_mask(
+            g_lorawan_config.uplink_frequencies,
+            sizeof(g_lorawan_config.uplink_frequencies) /
+                sizeof(g_lorawan_config.uplink_frequencies[0]))) {
+        ESP_LOGE(TAG_LORA, "Failed to apply configured uplink channel selection");
+        vTaskDelete(NULL);
+        return;
     }
 
     if (!g_lorawan_config.use_otaa) {
@@ -2920,6 +2995,9 @@ void lorawan_task(void *pvParameters) {
                     if (LoRaWANTxInProgress) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: TX in progress");
                         s_last_skip_log = now;
+                    } else if (fuota_is_session_active()) {
+                        ESP_LOGI(TAG_LORA, "Uplink skip: FUOTA session active");
+                        s_last_skip_log = now;
                     } else if (lorawan_cmd_queue_count > 0) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: ACK queue=%u", (unsigned)lorawan_cmd_queue_count);
                         s_last_skip_log = now;
@@ -2935,6 +3013,7 @@ void lorawan_task(void *pvParameters) {
 
             if (g_reset_phase == LORAWAN_RESET_IDLE &&
                 !g_recovery_reset_requested &&
+                !fuota_is_session_active() &&
                 !LoRaWANTxInProgress && !LoRaMacIsBusy() &&
                 lorawan_cmd_queue_count == 0 &&
                 !g_heartbeat_due && !g_diagnostics_due &&

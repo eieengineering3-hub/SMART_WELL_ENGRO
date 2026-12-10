@@ -19,7 +19,16 @@ SETTINGS_PATH = APP_DIR / "chirpstack_settings.json"
 LOG_PATH = APP_DIR / "downlink_commands.log"
 PROTOCOL_VERSION = 0x01
 PROVISIONING_FPORT = 3
-CHANNELS_HZ = (923500000, 923400000, 923200000)
+CHANNELS_HZ = (
+    923500000,
+    923400000,
+    923200000,
+    923700000,
+    924200000,
+    924400000,
+    924600000,
+    924800000,
+)
 RX2_FREQUENCY_HZ = 923200000
 RX2_DATA_RATE = 2
 MAX_TRANSACTION_ID = 0xFFFF
@@ -33,7 +42,12 @@ PARAMETER_ACTIONS = {
         0x11, "choice", ("Disabled", "Enabled"), "Disabled"
     ),
     "Set diagnostics interval": (0x12, "integer", None, "3600"),
-    "Set uplink channel list": (0x20, "fixed", None, "Current firmware plan"),
+    "Set uplink channel list": (
+        0x20,
+        "channels",
+        None,
+        "923500000,923400000,923200000,923700000,924200000,924400000,924600000,924800000",
+    ),
     "Set RX2 configuration": (0x21, "fixed", None, "923200000 Hz / DR2"),
 }
 ONE_OFF_ACTIONS = {
@@ -130,7 +144,25 @@ def encode_parameter(parameter_id, value):
             raise ValueError("Interval must be between 60 and 86400 seconds.")
         return seconds.to_bytes(4, "little")
     if parameter_id == 0x20:
-        return b"".join(freq.to_bytes(4, "little") for freq in CHANNELS_HZ)
+        if value is None:
+            channels = list(CHANNELS_HZ)
+            return b"".join(frequency.to_bytes(4, "little") for frequency in channels)
+        parts = [part.strip() for part in str(value).split(",")]
+        if len(parts) != 8:
+            raise ValueError("Enter exactly eight comma-separated channel parameters.")
+        try:
+            channels = [int(part) for part in parts]
+        except ValueError as exc:
+            raise ValueError("Channel frequencies must be whole numbers.") from exc
+        enabled = [frequency for frequency in channels if frequency != 0]
+        if len(set(enabled)) != len(enabled):
+            raise ValueError("Channel frequencies must be distinct.")
+        if not enabled:
+            raise ValueError("At least one uplink channel must be enabled.")
+        invalid = [frequency for frequency in channels if frequency != 0 and frequency not in CHANNELS_HZ]
+        if invalid:
+            raise ValueError("Channel frequencies must be selected from the 8-channel AS923 pool.")
+        return b"".join(frequency.to_bytes(4, "little") for frequency in channels)
     if parameter_id == 0x21:
         return RX2_FREQUENCY_HZ.to_bytes(4, "little") + bytes((RX2_DATA_RATE,))
     raise ValueError(
@@ -515,11 +547,13 @@ class ChirpStackDownlinkApp:
                 ttk.Label(
                     self.value_area, text="60–86400 seconds"
                 ).grid(row=0, column=2, sticky="w", padx=(8, 0))
-            elif parameter_id == 0x20:
+            elif kind == "channels":
+                control = ttk.Entry(self.value_area, textvariable=variable, width=42)
+                control.grid(row=0, column=1, sticky="w", padx=(8, 0))
                 ttk.Label(
                     self.value_area,
-                    text="923500000, 923400000, 923200000 Hz (fixed by firmware)",
-                ).grid(row=0, column=1, sticky="w", padx=(8, 0))
+                    text="8 values; use 0 to disable: 923500000,923400000,...",
+                ).grid(row=0, column=2, sticky="w", padx=(8, 0))
             elif parameter_id == 0x21:
                 ttk.Label(
                     self.value_area,

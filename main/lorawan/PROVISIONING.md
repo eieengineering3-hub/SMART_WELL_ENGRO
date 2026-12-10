@@ -67,7 +67,7 @@ Begin, commit, abort, reboot, heartbeat-response, and diagnostic-request frames 
 | `0x10` | Uplink interval | `uint32` seconds, 60–86400 |
 | `0x11` | Periodic diagnostics | One byte: `0` = disabled, `1` = enabled |
 | `0x12` | Diagnostics interval | `uint32` seconds, 60–86400 |
-| `0x20` | Uplink channels | Three `uint32` frequencies in Hz; this firmware accepts the current ChirpStack plan only: 923500000, 923400000, 923200000 |
+| `0x20` | Uplink channels | Eight `uint32` channel parameters in Hz; `0` disables that channel. Allowed enabled frequencies: 923500000, 923400000, 923200000, 923700000, 924200000, 924400000, 924600000, 924800000 |
 | `0x21` | RX2 frequency and data rate | `uint32` frequency in Hz followed by one DR byte; currently restricted to 923200000 Hz / DR2 |
 | `0x30` | DevEUI | 8 bytes |
 | `0x31` | JoinEUI | 8 bytes |

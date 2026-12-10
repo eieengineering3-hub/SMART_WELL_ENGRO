@@ -28,7 +28,7 @@ VALIDATION_HASH_RE = re.compile(
 def image_validation_hash(image_path: Path, chip: str) -> bytes:
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
-        esptool.main(["--chip", chip, "image_info", str(image_path)])
+        esptool.main(["--chip", chip, "image-info", str(image_path)])
 
     match = VALIDATION_HASH_RE.search(output.getvalue())
     if match is None:

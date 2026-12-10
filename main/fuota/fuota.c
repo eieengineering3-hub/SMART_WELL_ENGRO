@@ -40,6 +40,7 @@ static EventGroupHandle_t s_update_events;
 static bool s_boot_test_pending;
 static uint32_t s_prepared_file_size;
 static uint32_t s_completed_file_size;
+static volatile bool s_fuota_session_active = false;
 
 static LmhPackage_t *s_clock_sync_package;
 static LmhPackage_t *s_multicast_package;
@@ -424,8 +425,15 @@ static bool fragmentation_session_setup(uint16_t fragment_count,
                                         uint8_t fragment_size,
                                         uint8_t padding)
 {
-    return patch_storage_prepare(fragment_count, fragment_size, padding,
-                                 &s_prepared_file_size);
+    bool ok = patch_storage_prepare(fragment_count, fragment_size, padding,
+                                    &s_prepared_file_size);
+    s_fuota_session_active = ok;
+    if (ok) {
+        ESP_LOGI(TAG, "FUOTA session active: %u fragments x %u bytes (%lu bytes total)",
+                 (unsigned)fragment_count, (unsigned)fragment_size,
+                 (unsigned long)s_prepared_file_size);
+    }
+    return ok;
 }
 
 static int8_t fragmentation_write(uint32_t address, uint8_t *data,
@@ -452,6 +460,8 @@ static void fragmentation_progress(uint16_t received, uint16_t total,
 
 static void fragmentation_done(int32_t status, uint32_t size)
 {
+    s_fuota_session_active = false;
+
     if (status != FRAG_SESSION_FINISHED || size == 0 ||
         size != s_prepared_file_size || s_update_events == NULL) {
         ESP_LOGE(TAG, "Fragment session failed (status=%ld size=%lu expected=%lu)",
@@ -462,6 +472,11 @@ static void fragmentation_done(int32_t status, uint32_t size)
 
     s_completed_file_size = size;
     xEventGroupSetBits(s_update_events, UPDATE_READY_TO_APPLY);
+}
+
+bool fuota_is_session_active(void)
+{
+    return s_fuota_session_active;
 }
 
 static LmHandlerErrorStatus_t fuota_device_time_request(void)

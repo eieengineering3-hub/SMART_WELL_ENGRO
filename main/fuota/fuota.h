@@ -9,6 +9,7 @@
 esp_err_t fuota_boot_guard_init(void);
 void fuota_mark_radio_ready(void);
 void fuota_mark_confirmed_uplink_ack(void);
+bool fuota_is_session_active(void);
 
 esp_err_t fuota_lorawan_init(void);
 void fuota_lorawan_process(void);

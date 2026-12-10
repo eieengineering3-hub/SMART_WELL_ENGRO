@@ -83,11 +83,12 @@ because NVS encryption is disabled.
    uplink, depending on the activation path. A staged OTAA config that fails
    five join attempts is rolled back and raises reset reason 4.
 
-`lorawan_config_is_valid()` deliberately limits channels to 923.5, 923.4, and
-923.2 MHz and RX2 to 923.2 MHz / DR2. The channel list's first two entries are
-fixed and the third must be unique, so all three accepted frequencies are
-effectively fixed. Do not advertise arbitrary channel/frequency provisioning
-without changing and testing the firmware validation and regional setup.
+`lorawan_config_is_valid()` accepts eight `uint32` channel parameters. A `0`
+disables that position; enabled values must be distinct members of the fixed
+AS923 pool: 923.2, 923.4, 923.5, 923.7, 924.2, 924.4, 924.6, and 924.8 MHz.
+RX2 remains fixed at 923.2 MHz / DR2. Parameter `0x20` stores the complete
+eight-channel selection and the next reboot applies it as a LoRaMAC
+active/default channel mask.
 
 ## Protocol result handling
 

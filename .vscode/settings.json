@@ -1,5 +1,5 @@
 {
-    "idf.currentSetup": "E:\\.espressifdirectory\\v6.0.1\\esp-idf",
+    "idf.currentSetup": "C:\\Espressif\\.espressif\\v6.0.1\\esp-idf",
     "python-envs.defaultEnvManager": "ms-python.python:venv",
     "idf.flashType": "UART",
     "idf.port": "COM43"

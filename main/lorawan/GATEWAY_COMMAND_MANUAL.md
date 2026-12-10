@@ -97,7 +97,7 @@ The examples use transaction ID `0x1234`. The SET frame prefix is:
 | `10` | Uplink interval | `uint32` seconds, 60-86400, little-endian |
 | `11` | Periodic diagnostics | One byte: `00` disabled, `01` enabled |
 | `12` | Diagnostics interval | `uint32` seconds, 60-86400, little-endian |
-| `20` | Uplink channel list | Three little-endian `uint32` frequencies in Hz |
+| `20` | Uplink channel list | Eight little-endian `uint32` parameters from the 923.2–924.8 MHz AS923 pool; `0` disables a channel |
 | `21` | RX2 frequency and DR | Little-endian `uint32` Hz, then one DR byte |
 | `30` | DevEUI | 8 raw bytes |
 | `31` | JoinEUI | 8 raw bytes |
@@ -116,13 +116,14 @@ Exact examples:
 | Uplink interval 600 seconds | `01 02 12 34 10 04 58 02 00 00` |
 | Periodic diagnostics enabled | `01 02 12 34 11 01 01` |
 | Diagnostics interval 3600 seconds | `01 02 12 34 12 04 10 0E 00 00` |
-| Current three-channel plan | `01 02 12 34 20 0C E0 7D 0B 37 40 F7 09 37 00 EA 06 37` |
+| Eight-channel plan example | `01 02 12 34 20 20 E0 7D 0B 37 40 F7 09 37 00 EA 06 37 20 8B 0E 37 40 2C 16 37 80 39 19 37 C0 46 1C 37 00 54 1F 37` |
 | RX2 923200000 Hz, DR2 | `01 02 12 34 21 05 00 EA 06 37 02` |
 
-The current three-channel plan encodes, in order, 923500000, 923400000, and
-923200000 Hz. The validator requires the first two channels in that order and
-the third to be a distinct allowed channel; with those first two fixed, the
-accepted third channel is 923200000 Hz.
+The example encodes all eight frequencies. Each parameter must be `0` to
+disable that channel or one of 923500000, 923400000, 923200000, 923700000,
+924200000, 924400000, 924600000, and 924800000 Hz. At least one channel must
+remain enabled. Enabled frequencies must be distinct. The configured channel
+mask is applied after reboot.
 
 Credential SET frame shapes are shown below for protocol completeness only.
 Replace each bracketed field with exactly the listed number of raw bytes. These

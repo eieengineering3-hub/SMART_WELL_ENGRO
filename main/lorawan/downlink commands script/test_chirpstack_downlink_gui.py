@@ -30,7 +30,8 @@ class DownlinkFrameTests(unittest.TestCase):
         self.assertEqual(
             build_set_frame(4660, 0x20, None),
             bytes.fromhex(
-                "01 02 12 34 20 0C E0 7D 0B 37 40 F7 09 37 00 EA 06 37"
+                "01 02 12 34 20 20 E0 7D 0B 37 40 F7 09 37 00 EA 06 37 "
+                "20 8B 0E 37 40 2C 16 37 80 39 19 37 C0 46 1C 37 00 54 1F 37"
             ),
         )
         self.assertEqual(
@@ -45,6 +46,25 @@ class DownlinkFrameTests(unittest.TestCase):
             encode_parameter(0x03, "6")
         with self.assertRaises(ValueError):
             encode_parameter(0x32, "001122")
+        with self.assertRaises(ValueError):
+            encode_parameter(0x20, "923500000,923500000,923200000,923700000,924200000,924400000,924600000,924800000")
+        with self.assertRaises(ValueError):
+            encode_parameter(0x20, "923500000,923400000,999999999,923700000,924200000,924400000,924600000,924800000")
+        with self.assertRaises(ValueError):
+            encode_parameter(0x20, "0,0,0,0,0,0,0,0")
+
+    def test_custom_eight_channel_selection_is_encoded_little_endian(self):
+        payload = encode_parameter(
+            0x20,
+            "923700000,0,923200000,0,924200000,924400000,0,924800000",
+        )
+        self.assertEqual(
+            payload,
+            bytes.fromhex(
+                "20 8B 0E 37 00 00 00 00 00 EA 06 37 00 00 00 00 "
+                "40 2C 16 37 80 39 19 37 00 00 00 00 00 54 1F 37"
+            ),
+        )
 
     def test_decimal_transaction_id_is_displayed_and_encoded_as_hex(self):
         self.assertEqual(parse_decimal_id("4660"), 4660)

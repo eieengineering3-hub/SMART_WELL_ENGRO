@@ -330,16 +330,27 @@ function encodeParameterValue(parameter, value) {
         break;
     case 0x20:
         var channels = Array.isArray(value) ? value : value.frequenciesHz;
-        if (!Array.isArray(channels) || channels.length !== 3 ||
-            Number(channels[0]) !== 923500000 ||
-            Number(channels[1]) !== 923400000 ||
-            Number(channels[2]) !== 923200000) {
-            throw new Error("Firmware requires channels [923500000, 923400000, 923200000] Hz");
+        var allowedChannels = [
+            923500000, 923400000, 923200000, 923700000,
+            924200000, 924400000, 924600000, 924800000
+        ];
+        if (!Array.isArray(channels) || channels.length !== 8) {
+            throw new Error("Firmware requires exactly eight uplink channel parameters");
         }
         for (var i = 0; i < channels.length; i++) {
             number = Number(channels[i]);
+            if (number === 0) {
+                result.push(0, 0, 0, 0);
+                continue;
+            }
             if (!isIntegerInRange(number, 1, 0xFFFFFFFF)) {
                 throw new Error("Channel frequencies must be positive uint32 values");
+            }
+            if (allowedChannels.indexOf(number) === -1) {
+                throw new Error("Channel frequency is not in the AS923 gateway channel pool");
+            }
+            if (channels.slice(0, i).filter(function (v) { return Number(v) !== 0; }).indexOf(number) !== -1) {
+                throw new Error("Uplink channel frequencies must be distinct");
             }
             putU32LE(result, number);
         }
@@ -492,10 +503,11 @@ function decodeDownlink(input) {
         } else if ((bytes[4] === 0x10 || bytes[4] === 0x12) &&
                    bytes[5] === 4) {
             data.value_seconds = u32(bytes, 6);
-        } else if (bytes[4] === 0x20 && bytes[5] === 12) {
-            data.value_frequencies_hz = [
-                u32(bytes, 6), u32(bytes, 10), u32(bytes, 14)
-            ];
+        } else if (bytes[4] === 0x20 && bytes[5] === 32) {
+            data.value_frequencies_hz = [];
+            for (var channelIndex = 0; channelIndex < 8; channelIndex++) {
+                data.value_frequencies_hz.push(u32(bytes, 6 + channelIndex * 4));
+            }
         } else if (bytes[4] === 0x21 && bytes[5] === 5) {
             data.value = {
                 frequency_hz: u32(bytes, 6),
