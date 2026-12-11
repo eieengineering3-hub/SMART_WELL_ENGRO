@@ -1,0 +1,24 @@
+Command: ninja all
+[1/12] Performing build step for 'bootloader'
+[1/1] C:\WINDOWS\system32\cmd.exe /C "cd /D "F:\EIE Projects\SmartWell\New folder (2)\build\bootloader" && C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe E:/.espressifdirectory/v6.0.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/bootloader.bin""
+Bootloader binary size 0x52a0 bytes. 0x2d60 bytes (35%) free.
+[2/12] No install step for 'bootloader'
+[3/12] Completed 'bootloader'
+[4/12] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/fuota/fuota_trace.c.obj
+[5/12] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/app_main.c.obj
+F:/EIE Projects/SmartWell/New folder (2)/main/app_main.c:140:13: warning: 'electricity_monitor_task' defined but not used [-Wunused-function]
+  140 | static void electricity_monitor_task(void *arg) {
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~
+[6/12] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/lorawan/lorawan.c.obj
+[7/12] Building C object esp-idf/main/CMakeFiles/__idf_main.dir/fuota/fuota.c.obj
+[8/12] Linking C static library esp-idf\main\libmain.a
+[9/12] Generating esp-idf/esp_system/ld/sections.ld
+[10/12] Linking CXX executable ESP_IDF_FINA_PROJECT_CODE.elf
+[11/12] Generating binary image from built executable
+esptool v5.3.dev2
+Creating ESP32-S3 image...
+Merged 2 ELF sections.
+Successfully created ESP32-S3 image.
+Generated F:/EIE Projects/SmartWell/New folder (2)/build/ESP_IDF_FINA_PROJECT_CODE.bin
+[12/12] C:\WINDOWS\system32\cmd.exe /C "cd /D "F:\EIE Projects\SmartWell\New folder (2)\build" && C:\Espressif\tools\python\v6.0.1\venv\Scripts\python.exe E:/.espressifdirectory/v6.0.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app "F:/EIE Projects/SmartWell/New folder (2)/build/partition_table/partition-table.bin" "F:/EIE Projects/SmartWell/New folder (2)/build/ESP_IDF_FINA_PROJECT_CODE.bin""
+ESP_IDF_FINA_PROJECT_CODE.bin binary size 0x88bd0 bytes. Smallest app partition is 0x200000 bytes. 0x177430 bytes (73%) free.
