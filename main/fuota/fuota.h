@@ -6,6 +6,11 @@
 #include "esp_err.h"
 #include "LoRaMac.h"
 
+/* LoRaMac-node SysTime is GPS seconds + UNIX_GPS_EPOCH_OFFSET, which runs
+ * ahead of UTC by the GPS-UTC leap second count. Subtract it before setting
+ * the wall clock. */
+#define LORAWAN_GPS_UTC_LEAP_SECONDS 18
+
 esp_err_t fuota_boot_guard_init(void);
 void fuota_mark_radio_ready(void);
 void fuota_mark_confirmed_uplink_ack(void);

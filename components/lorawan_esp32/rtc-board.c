@@ -59,15 +59,30 @@ uint32_t RtcGetCalendarTime( uint16_t *milliseconds )
     return (uint32_t)(now_us / 1000000);
 }
 
+/* SysTimeSet() stores the offset between network time and the calendar
+ * counter (seconds since boot) here, and SysTimeGet() adds it back. Without
+ * it SysTime is only the uptime, so DeviceTimeAns, TS003 clock sync and the
+ * TS004 session start time have no effect. The offset is kept in RAM because
+ * the calendar counter restarts at every boot; it is set again by the next
+ * time sync. */
+static uint32_t RtcBkupSeconds = 0;
+static uint32_t RtcBkupSubSeconds = 0;
+static portMUX_TYPE RtcBkupLock = portMUX_INITIALIZER_UNLOCKED;
+
 void RtcBkupWrite( uint32_t data0, uint32_t data1 )
 {
-    // Not implemented - would use NVS for persistence
+    taskENTER_CRITICAL( &RtcBkupLock );
+    RtcBkupSeconds = data0;
+    RtcBkupSubSeconds = data1;
+    taskEXIT_CRITICAL( &RtcBkupLock );
 }
 
 void RtcBkupRead( uint32_t *data0, uint32_t *data1 )
 {
-    *data0 = 0;
-    *data1 = 0;
+    taskENTER_CRITICAL( &RtcBkupLock );
+    *data0 = RtcBkupSeconds;
+    *data1 = RtcBkupSubSeconds;
+    taskEXIT_CRITICAL( &RtcBkupLock );
 }
 
 void RtcProcess( void )

@@ -38,6 +38,9 @@ static const char *rx_slot_name(LoRaMacRxSlot_t slot)
     }
 }
 
+/* SysTime below this (2020-01-01 UTC) means only the uptime is known. */
+#define FUOTA_TRACE_MIN_SYNCED_TIME 1577836800UL
+
 static int32_t seconds_until_gps(uint32_t gps_seconds)
 {
     SysTime_t now = SysTimeGet();
@@ -88,12 +91,23 @@ static int decode_mcast_request(uint8_t cmd, const uint8_t *p, size_t n,
     case 0x05: {
         if (n < 10) return -1;
         uint32_t session_time = le32(p + 1);
+        int32_t start_in = seconds_until_gps(session_time);
         ESP_LOGI(TAG, "  TS004 %s group=%u start in %ld s, timeout=%lu s, "
                       "freq=%lu Hz, DR%u",
                  cmd == 0x04 ? "McClassCSessionReq" : "McClassBSessionReq",
-                 p[0] & 0x03, (long)seconds_until_gps(session_time),
+                 p[0] & 0x03, (long)start_in,
                  1UL << (p[5] & 0x0F), (unsigned long)(le24(p + 6) * 100U),
                  p[9]);
+        if (SysTimeGet().Seconds < FUOTA_TRACE_MIN_SYNCED_TIME) {
+            ESP_LOGW(TAG, "  Device clock is not synchronized (no DeviceTimeAns or "
+                          "TS003 sync yet): the session start cannot be scheduled");
+        } else if (start_in <= 0) {
+            ESP_LOGW(TAG, "  Session start time has already passed by %ld s",
+                     (long)-start_in);
+        } else if (start_in > 0xFFFFFF) {
+            ESP_LOGW(TAG, "  Session start is %ld s away; the device clock or the "
+                          "server time is wrong", (long)start_in);
+        }
         return 10;
     }
     default:

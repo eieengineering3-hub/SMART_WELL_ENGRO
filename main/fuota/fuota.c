@@ -627,7 +627,7 @@ static void fuota_time_updated(bool is_synchronized, int32_t correction)
              is_synchronized ? "synchronized" : "corrected", (long)correction);
     SysTime_t system_time = SysTimeGet();
     struct timeval time_value = {
-        .tv_sec = (time_t)system_time.Seconds,
+        .tv_sec = (time_t)system_time.Seconds - LORAWAN_GPS_UTC_LEAP_SECONDS,
         .tv_usec = 0,
     };
     settimeofday(&time_value, NULL);
