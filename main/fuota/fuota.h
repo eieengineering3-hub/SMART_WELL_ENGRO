@@ -15,6 +15,13 @@ esp_err_t fuota_boot_guard_init(void);
 void fuota_mark_radio_ready(void);
 void fuota_mark_confirmed_uplink_ack(void);
 bool fuota_is_session_active(void);
+/* True while fragments are being received or a finished update is being
+ * verified/applied. Application uplinks (telemetry, heartbeat, diagnostics)
+ * should pause so they do not collide with multicast fragments. */
+bool fuota_is_busy(void);
+/* True while a freshly updated image still has to pass its boot self-test
+ * (one acknowledged confirmed uplink) before rollback is cancelled. */
+bool fuota_boot_test_pending(void);
 
 esp_err_t fuota_lorawan_init(void);
 void fuota_lorawan_process(void);

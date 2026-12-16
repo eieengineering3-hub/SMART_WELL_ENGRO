@@ -35,8 +35,23 @@
 #define FUOTA_ANSWER_TX_TIMEOUT    pdMS_TO_TICKS(15000)
 #define FUOTA_PATCH_MAGIC          "DELT"
 #define FUOTA_IO_BUFFER_SIZE       1024U
-#define FUOTA_BOOT_VERIFY_TIMEOUT  pdMS_TO_TICKS(120000)
+/* Long enough for an OTAA join plus many confirmed uplinks: a few missed ACKs
+ * (e.g. gateway busy) must not roll back a good image. */
+#define FUOTA_BOOT_VERIFY_TIMEOUT  pdMS_TO_TICKS(15UL * 60UL * 1000UL)
 #define FUOTA_SESSION_IDLE_TIMEOUT pdMS_TO_TICKS(30UL * 60UL * 1000UL)
+
+/* After a verified update the device stays on the old image until the server
+ * has finished the deployment, so its FragSessionStatusReq gets an answer:
+ *  - FragSessionStatusAns transmitted, or FragSessionDeleteReq -> reboot soon
+ *  - multicast session ended -> wait for the status request, then reboot
+ *  - otherwise reboot after the hard cap. */
+#define FUOTA_REBOOT_AFTER_STATUS   pdMS_TO_TICKS(5000)
+#define FUOTA_REBOOT_AFTER_MC_END   pdMS_TO_TICKS(10UL * 60UL * 1000UL)
+#define FUOTA_REBOOT_MAX_WAIT       pdMS_TO_TICKS(120UL * 60UL * 1000UL)
+#define FUOTA_REBOOT_ANSWER_GRACE   pdMS_TO_TICKS(60UL * 1000UL)
+
+#define FRAG_STATUS_ANS_CID         0x01U
+#define FRAG_STATUS_ANS_SIZE        5U
 
 #define BOOT_TEST_RADIO_READY      BIT0
 #define BOOT_TEST_UPLINK_ACK       BIT1
@@ -55,6 +70,8 @@ static volatile bool s_update_apply_pending;
 static uint8_t *s_fragment_staging;
 static uint8_t s_fragmentation_session_index;
 static TickType_t s_last_fragment_tick;
+static volatile bool s_reboot_pending;      /* new image verified, boot set */
+static volatile TickType_t s_reboot_deadline;
 
 static void fragmentation_release_staging(void);
 static void fuota_restore_unicast_class_c(void);
@@ -368,10 +385,50 @@ static esp_err_t apply_staged_delta(uint32_t received_size)
         return err;
     }
 
-    ESP_LOGI(TAG, "Verified delta image; rebooting into %s", target->label);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    esp_restart();
+    ESP_LOGI(TAG, "Verified delta image in %s; boot partition set", target->label);
     return ESP_OK;
+}
+
+/* Bring the pending reboot forward to at most `delay` from now. */
+static void fuota_reboot_soon(TickType_t delay, const char *reason)
+{
+    if (!s_reboot_pending) {
+        return;
+    }
+    TickType_t now = xTaskGetTickCount();
+    if ((int32_t)(s_reboot_deadline - now) > (int32_t)delay) {
+        s_reboot_deadline = now + delay;
+        ESP_LOGI(TAG, "FUOTA reboot in %lu s: %s",
+                 (unsigned long)(delay / configTICK_RATE_HZ), reason);
+    }
+}
+
+/* Runs in delta_update_task. The LoRaWAN task keeps running (and answering
+ * the server) on the old image until the deadline. */
+static void wait_then_reboot(void)
+{
+    ESP_LOGW(TAG, "Update ready. Rebooting after the server's fragmentation status "
+                  "request is answered, 10 min after the multicast session ends, "
+                  "or in %lu min at the latest",
+             (unsigned long)(FUOTA_REBOOT_MAX_WAIT / configTICK_RATE_HZ / 60U));
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        TickType_t now = xTaskGetTickCount();
+        int32_t overdue = (int32_t)(now - s_reboot_deadline);
+        if (overdue < 0) {
+            continue;
+        }
+        /* Let queued FUOTA answers (e.g. FragSessionDeleteAns) go out first. */
+        if (s_answer_count > 0 && overdue < (int32_t)FUOTA_REBOOT_ANSWER_GRACE) {
+            continue;
+        }
+        break;
+    }
+
+    ESP_LOGW(TAG, "Rebooting into the new firmware");
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
 }
 
 static void delta_update_task(void *arg)
@@ -388,10 +445,15 @@ static void delta_update_task(void *arg)
         if (err == ESP_OK) {
             err = apply_staged_delta(file_size);
         }
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Staged delta update failed: %s", esp_err_to_name(err));
-        }
         fragmentation_release_staging();
+        if (err == ESP_OK) {
+            /* Set before clearing apply_pending so no new session slips in. */
+            s_reboot_deadline = xTaskGetTickCount() + FUOTA_REBOOT_MAX_WAIT;
+            s_reboot_pending = true;
+            s_update_apply_pending = false;
+            wait_then_reboot();  /* does not return */
+        }
+        ESP_LOGE(TAG, "Staged delta update failed: %s", esp_err_to_name(err));
         s_update_apply_pending = false;
     }
 }
@@ -456,7 +518,8 @@ esp_err_t fuota_boot_guard_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGW(TAG, "Pending OTA image; requiring radio health and confirmed uplink ACK");
+    ESP_LOGW(TAG, "Pending OTA image; need radio health and one confirmed uplink ACK within %lu min",
+             (unsigned long)(FUOTA_BOOT_VERIFY_TIMEOUT / configTICK_RATE_HZ / 60U));
     return ESP_OK;
 }
 
@@ -508,8 +571,9 @@ static bool fragmentation_session_setup(uint8_t session_index,
         ESP_LOGW(TAG, "Rejecting overlapping FUOTA fragmentation session");
         return false;
     }
-    if (s_update_apply_pending || s_fragment_staging != NULL) {
-        ESP_LOGW(TAG, "Rejecting FUOTA session while a completed update is applying");
+    if (s_update_apply_pending || s_fragment_staging != NULL || s_reboot_pending) {
+        ESP_LOGW(TAG, "Rejecting FUOTA session: a completed update is %s",
+                 s_reboot_pending ? "waiting to reboot" : "applying");
         return false;
     }
 
@@ -604,12 +668,24 @@ static void fragmentation_done(int32_t status, uint32_t size)
 
 static void fragmentation_session_delete(uint8_t session_index)
 {
-    fragmentation_abort(session_index, "TS004 session deleted");
+    /* The server only deletes the session once it is done with it. */
+    fuota_reboot_soon(FUOTA_REBOOT_AFTER_STATUS, "FragSessionDeleteReq received");
+    fragmentation_abort(session_index, "TS005 session deleted");
 }
 
 bool fuota_is_session_active(void)
 {
     return s_fuota_session_active;
+}
+
+bool fuota_is_busy(void)
+{
+    return s_fuota_session_active || s_update_apply_pending;
+}
+
+bool fuota_boot_test_pending(void)
+{
+    return s_boot_test_pending;
 }
 
 static LmHandlerErrorStatus_t fuota_device_time_request(void)
@@ -893,6 +969,7 @@ LmHandlerErrorStatus_t LmHandlerRequestClass(DeviceClass_t new_class)
 {
     if (new_class == CLASS_A) {
         ESP_LOGI(TAG, "Multicast session timeout reached; returning to unicast Class C");
+        fuota_reboot_soon(FUOTA_REBOOT_AFTER_MC_END, "multicast session ended");
         s_restore_unicast_class_c = true;
         fuota_restore_unicast_class_c();
         return LORAMAC_HANDLER_SUCCESS;
@@ -1038,10 +1115,17 @@ static void fuota_answer_on_mcps_confirm(const McpsConfirm_t *confirm)
         return;
     }
     if (confirm->Status == LORAMAC_EVENT_INFO_STATUS_OK) {
+        bool status_answer = answer->port == FUOTA_PORT_FRAGMENTATION &&
+                             answer->size >= 1 &&
+                             answer->data[0] == FRAG_STATUS_ANS_CID;
         char outcome[48];
         snprintf(outcome, sizeof(outcome), "transmitted (attempt %u)",
                  (unsigned)answer->attempts);
         answer_pop(outcome);
+        if (status_answer) {
+            fuota_reboot_soon(FUOTA_REBOOT_AFTER_STATUS,
+                              "FragSessionStatusAns transmitted");
+        }
     } else {
         answer_failed(lorawan_event_status_to_string(confirm->Status));
     }
@@ -1052,6 +1136,29 @@ LmHandlerErrorStatus_t LmHandlerSend(LmHandlerAppData_t *app_data,
 {
     if (app_data == NULL || (app_data->BufferSize > 0 && app_data->Buffer == NULL)) {
         return LORAMAC_HANDLER_ERROR;
+    }
+
+    /* TS005 FragSessionStatusAns: byte 3 is "MissingFrag", the number of
+     * fragments still needed to finish the file. LoRaMac-node reports the
+     * number of fragments that were lost on the way, even when redundancy
+     * fragments recovered them, and ChirpStack marks the device failed when
+     * it is non-zero. Once the image is rebuilt and verified nothing is
+     * missing, so report 0. */
+    uint8_t patched[FRAG_STATUS_ANS_SIZE];
+    LmHandlerAppData_t status_answer;
+    if (s_reboot_pending && app_data->Port == FUOTA_PORT_FRAGMENTATION &&
+        app_data->BufferSize == FRAG_STATUS_ANS_SIZE &&
+        app_data->Buffer[0] == FRAG_STATUS_ANS_CID &&
+        ((app_data->Buffer[2] >> 6) & 0x03U) == s_fragmentation_session_index) {
+        memcpy(patched, app_data->Buffer, sizeof(patched));
+        if (patched[3] != 0) {
+            ESP_LOGI(TAG, "FragSessionStatusAns: %u lost fragments were recovered; "
+                          "reporting MissingFrag=0", (unsigned)patched[3]);
+            patched[3] = 0;
+        }
+        status_answer = *app_data;
+        status_answer.Buffer = patched;
+        app_data = &status_answer;
     }
 
     /* Never transmit here: this is usually called from inside the LoRaMac

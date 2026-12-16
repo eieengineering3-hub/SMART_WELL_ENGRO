@@ -37,6 +37,8 @@ extern void    lorawan_motor_schedule_stopped(void);
 extern void check_datetime_schedules(void);
 extern bool rtc_set_time(const struct tm *tm);
 extern bool rtc_get_time(struct tm *out_tm);
+extern bool rtc_system_time_is_valid(void);
+extern void nvs_save_time(void);  /* rtc.c: refuses to save an unset clock */
 
 /* ── Motor module globals ────────────────────────────────────── */
 motor_state_t g_motor_state = MOTOR_STATE_IDLE;
@@ -71,19 +73,8 @@ typedef struct {
 static motor_reset_snapshot_t g_system_reset_snapshot;
 static volatile bool g_system_reset_pending;
 
-/* NVS time backup */
-static const char *NVS_TIME_NAMESPACE = "time_backup";
+/* NVS time backup (saved through rtc.c's nvs_save_time) */
 static uint32_t g_nvs_time_save_counter = 0;
-
-static void nvs_save_time(void) {
-    nvs_handle_t h;
-    if (nvs_open(NVS_TIME_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
-    time_t now = time(NULL);
-    nvs_set_i64(h, "timestamp", (int64_t)now);
-    nvs_set_u8(h, "valid", 1);
-    nvs_commit(h);
-    nvs_close(h);
-}
 
 /* ── Motor relay helper ──────────────────────────────────────── */
 
@@ -685,10 +676,14 @@ void motor_timer_task(void *arg) {
         g_nvs_time_save_counter++;
         if (g_nvs_time_save_counter >= 60) {
             g_nvs_time_save_counter = 0;
-            nvs_save_time();
-            time_t now = time(NULL);
-            struct tm *tn = localtime(&now);
-            if (tn && tn->tm_year + 1900 >= 2024) rtc_set_time(tn);
+            /* Only persist a clock that has actually been set; otherwise the
+             * 1970 boot time would overwrite the NVS and DS1307 backups. */
+            if (rtc_system_time_is_valid()) {
+                nvs_save_time();
+                time_t now = time(NULL);
+                struct tm tn;
+                if (localtime_r(&now, &tn) != NULL) rtc_set_time(&tn);
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

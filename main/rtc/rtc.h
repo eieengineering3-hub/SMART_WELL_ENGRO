@@ -11,6 +11,7 @@
 bool rtc_get_time(struct tm *out_tm);
 bool rtc_set_time(const struct tm *tm);
 bool rtc_time_is_valid(const struct tm *tm);
+bool rtc_system_time_is_valid(void);  /* false until the clock has been set */
 void rtc_init_from_backup(void);
 bool rtc_i2c_init(void);
 

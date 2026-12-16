@@ -212,15 +212,22 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                 }
                 /* setTime */
                 else if (strcmp(method->valuestring, "setTime") == 0) {
-                    if (cJSON_IsObject(params)) {
+                    cJSON *yr = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "year") : NULL;
+                    cJSON *mo = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "mon")  : NULL;
+                    cJSON *md = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "mday") : NULL;
+                    cJSON *hr = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "hour") : NULL;
+                    cJSON *mi = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "min")  : NULL;
+                    cJSON *se = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "sec")  : NULL;
+                    if (cJSON_IsNumber(yr) && cJSON_IsNumber(mo) && cJSON_IsNumber(md) &&
+                        cJSON_IsNumber(hr) && cJSON_IsNumber(mi) && cJSON_IsNumber(se)) {
                         struct tm t = {0};
-                        t.tm_year = cJSON_GetObjectItem(params,"year")->valueint - 1900;
-                        t.tm_mon  = cJSON_GetObjectItem(params,"mon")->valueint - 1;
-                        t.tm_mday = cJSON_GetObjectItem(params,"mday")->valueint;
-                        t.tm_hour = cJSON_GetObjectItem(params,"hour")->valueint;
-                        t.tm_min  = cJSON_GetObjectItem(params,"min")->valueint;
-                        t.tm_sec  = cJSON_GetObjectItem(params,"sec")->valueint;
-                        ok = rtc_set_time(&t);
+                        t.tm_year = yr->valueint - 1900;
+                        t.tm_mon  = mo->valueint - 1;
+                        t.tm_mday = md->valueint;
+                        t.tm_hour = hr->valueint;
+                        t.tm_min  = mi->valueint;
+                        t.tm_sec  = se->valueint;
+                        ok = rtc_set_time(&t);  /* rejects out-of-range values */
                     }
                 }
             }

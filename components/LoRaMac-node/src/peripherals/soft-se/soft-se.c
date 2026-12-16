@@ -96,10 +96,10 @@ static SecureElementStatus_t ComputeCmac( uint8_t* micBxBuffer, uint8_t* buffer,
 
     if( retval == SECURE_ELEMENT_SUCCESS )
     {
-        // Debug: Log the actual key being used
-        ESP_LOGI(SE_TAG, "CMAC using KeyID=%d, Key:", keyID);
-        ESP_LOG_BUFFER_HEX_LEVEL(SE_TAG, keyItem->KeyValue, 16, ESP_LOG_INFO);
-        
+        // Never log key material: the UART log is readable by anyone with
+        // physical access and ends up in bug reports.
+        ESP_LOGV(SE_TAG, "CMAC using KeyID=%d", keyID);
+
         AES_CMAC_SetKey( aesCmacCtx, keyItem->KeyValue );
 
         if( micBxBuffer != NULL )

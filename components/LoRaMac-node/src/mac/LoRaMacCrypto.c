@@ -354,22 +354,17 @@ static LoRaMacCryptoStatus_t ComputeCmacB0( uint8_t* msg, uint16_t len, KeyIdent
     // Initialize the first Block
     PrepareB0( len, keyID, isAck, dir, devAddr, fCnt, micBuff );
 
-    // Debug: Log MIC calculation parameters
-    ESP_LOGI(MIC_TAG, "=== MIC CALCULATION DEBUG ===");
-    ESP_LOGI(MIC_TAG, "DevAddr: 0x%08lX, FCnt: %lu, Dir: %d, KeyID: %d", devAddr, fCnt, dir, keyID);
-    ESP_LOGI(MIC_TAG, "B0 block:");
-    ESP_LOG_BUFFER_HEX_LEVEL(MIC_TAG, micBuff, 16, ESP_LOG_INFO);
-    ESP_LOGI(MIC_TAG, "Message (len=%d):", len);
-    ESP_LOG_BUFFER_HEX_LEVEL(MIC_TAG, msg, len > 32 ? 32 : len, ESP_LOG_INFO);
+    // MIC debug output: verbose only (compiled out at the default log level).
+    ESP_LOGV(MIC_TAG, "MIC: DevAddr=0x%08lX FCnt=%lu Dir=%d KeyID=%d len=%d",
+             (unsigned long)devAddr, (unsigned long)fCnt, dir, keyID, len);
 
     if( SecureElementComputeAesCmac( micBuff, msg, len, keyID, cmac ) != SECURE_ELEMENT_SUCCESS )
     {
         return LORAMAC_CRYPTO_ERROR_SECURE_ELEMENT_FUNC;
     }
-    
-    ESP_LOGI(MIC_TAG, "Computed MIC: 0x%08lX", *cmac);
-    ESP_LOGI(MIC_TAG, "=============================");
-    
+
+    ESP_LOGV(MIC_TAG, "MIC: computed 0x%08lX", (unsigned long)*cmac);
+
     return LORAMAC_CRYPTO_SUCCESS;
 }
 

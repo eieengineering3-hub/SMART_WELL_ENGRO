@@ -46,6 +46,17 @@ int g_window_count = 0;
 static uint8_t bcd2dec(uint8_t val) { return (val / 16 * 10) + (val % 16); }
 static uint8_t dec2bcd(uint8_t val) { return ((val / 10) << 4) | (val % 10); }
 
+/* The DS1307 stores a two-digit year, so only 2000-2099 can be represented.
+ * Anything before 2024 means the system clock was never set (1970 after a
+ * reboot); writing that would wrap the year byte (1970 -> 0x66 -> "2066"). */
+#define RTC_MIN_VALID_YEAR  2024
+#define RTC_MAX_VALID_YEAR  2099
+#define RTC_MIN_VALID_EPOCH ((time_t)1704067200)  /* 2024-01-01 00:00:00 UTC */
+
+bool rtc_system_time_is_valid(void) {
+    return time(NULL) >= RTC_MIN_VALID_EPOCH;
+}
+
 /* ── I2C bus / device handles ────────────────────────────────── */
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_ds1307_dev = NULL;
@@ -91,6 +102,13 @@ bool rtc_get_time(struct tm *out_tm) {
 }
 
 bool rtc_set_time(const struct tm *tm) {
+    if (tm == NULL || !rtc_time_is_valid(tm)) {
+        ESP_LOGW(TAG_RTC, "DS1307 set refused: invalid time %04d-%02d-%02d %02d:%02d:%02d",
+                 tm ? tm->tm_year + 1900 : 0, tm ? tm->tm_mon + 1 : 0,
+                 tm ? tm->tm_mday : 0, tm ? tm->tm_hour : 0,
+                 tm ? tm->tm_min : 0, tm ? tm->tm_sec : 0);
+        return false;
+    }
     uint8_t data[7];
     data[0] = dec2bcd(tm->tm_sec) & 0x7F;
     data[1] = dec2bcd(tm->tm_min);
@@ -113,7 +131,7 @@ bool rtc_set_time(const struct tm *tm) {
 
 bool rtc_time_is_valid(const struct tm *tm) {
     int year = tm->tm_year + 1900;
-    if (year < 2024 || year > 2100) return false;
+    if (year < RTC_MIN_VALID_YEAR || year > RTC_MAX_VALID_YEAR) return false;
     if (tm->tm_mon < 0 || tm->tm_mon > 11) return false;
     if (tm->tm_mday < 1 || tm->tm_mday > 31) return false;
     if (tm->tm_hour < 0 || tm->tm_hour > 23) return false;
@@ -134,7 +152,7 @@ static bool nvs_load_time(struct tm *out_tm) {
     if (e1 != ESP_OK || e2 != ESP_OK || valid != 1) return false;
     time_t ts = (time_t)timestamp;
     struct tm *tp = localtime(&ts);
-    if (!tp || tp->tm_year + 1900 < 2024) return false;
+    if (!tp || !rtc_time_is_valid(tp)) return false;
     *out_tm = *tp;
     return true;
 }
@@ -143,6 +161,8 @@ static bool g_rtc_initialized = false;
 
 /* ── NVS time save (public, called from lorawan gateway sync) ── */
 void nvs_save_time(void) {
+    /* Never replace a good backup with an unset (1970) clock. */
+    if (!rtc_system_time_is_valid()) return;
     nvs_handle_t h;
     if (nvs_open("time_backup", NVS_READWRITE, &h) != ESP_OK) return;
     time_t now = time(NULL);

@@ -98,20 +98,34 @@ Severity: **Critical** = wrong behaviour in the field or blocks work · **High**
 
 | ID | Severity | Title | Status |
 |---|---|---|---|
-| FW-01 | Critical | Unfinished git merge | Open |
-| FW-02 | Critical | LoRaWAN stack clock = uptime → wall clock set to 1970 | Fixed in source, **not built/verified** |
-| FW-03 | Critical | `rtc_set_time` accepts any date; 1970 is stored as 2066 and accepted on boot | Open |
+| FW-01 | Critical | Unfinished git merge | Done (merge committed in f99176f) |
+| FW-02 | Critical | LoRaWAN stack clock = uptime → wall clock set to 1970 | Fixed, built — **verify on hardware** |
+| FW-03 | Critical | `rtc_set_time` accepts any date; 1970 is stored as 2066 and accepted on boot | Fixed, built — **verify on hardware** |
 | FW-04 | High | LoRaWAN root keys hard-coded and committed; no flash encryption or secure boot | Open |
 | FW-05 | High | FUOTA image is only checked by SHA-256 (no signature) | Open |
 | FW-06 | Medium | Multicast reception only works because the multicast channel equals the RXC channel | Verify after FW-02 |
-| FW-07 | Medium | Device reboots 100 ms after rebuilding the image → ChirpStack's final step shows "failed" | Open |
-| FW-08 | Medium | Confirmed uplinks lost while gateway is busy with multicast (`McpsConfirm Status=9`); can make a good update roll back | Open |
-| FW-09 | Medium | Heartbeat/diagnostic uplinks not paused during a FUOTA session | Open |
-| FW-10 | Medium | Firmware version is not traceable (`89724f2-dirty`) | Open |
-| FW-11 | Low | Local patches to vendored LoRaMac-node are undocumented | Open |
-| FW-12 | Low | `build/` (1,615 files) tracked in git, no `.gitignore` | Open |
-| FW-13 | Low | Leap-second offset hard-coded to 18 | Accept / document |
-| FW-14 | Low | ABP mode writes frame counters to NVS on every frame | Open (ABP only) |
+| FW-07 | Medium | Device reboots 100 ms after rebuilding the image → ChirpStack's final step shows "failed" | Fixed, built — **verify on hardware** |
+| FW-08 | Medium | Confirmed uplinks lost while gateway is busy with multicast (`McpsConfirm Status=9`); can make a good update roll back | Mitigated, built — **verify on hardware** |
+| FW-09 | Medium | Heartbeat/diagnostic uplinks not paused during a FUOTA session | Fixed, built — **verify on hardware** |
+| FW-10 | Medium | Firmware version is not traceable (`89724f2-dirty`) | Fixed, built — **verify on hardware** |
+| FW-11 | Low | Local patches to vendored LoRaMac-node are undocumented | Done (`patches/loramac-node/`) |
+| FW-12 | Low | `build/` (1,615 files) tracked in git, no `.gitignore` | `.gitignore` added; untracking pending (team decision) |
+| FW-13 | Low | Leap-second offset hard-coded to 18 | Accepted (documented in `fuota.h`) |
+| FW-14 | Low | ABP mode writes frame counters to NVS on every frame | Fixed, built — **verify on hardware** (ABP only) |
+| FW-15 | High | LoRaWAN key printed to the serial log on every MIC (`soft-se.c`) | Fixed, built |
+
+#### Fixes made on 2026-12-15 (built, not yet tested on hardware)
+
+- **FW-03** `rtc.c`: `rtc_set_time()` refuses dates outside 2024–2099; `nvs_save_time()` refuses to save an unset clock. `motor.c` had its own copy of `nvs_save_time()` that saved every 60 s even before the clock was set: it now uses the guarded `rtc.c` version and only writes when `rtc_system_time_is_valid()`. `telemetry.c` `setTime` no longer dereferences missing JSON fields.
+- **FW-07** `fuota.c`: after the image is verified the device stays on the old firmware and reboots 5 s after its `FragSessionStatusAns` is transmitted (or a `FragSessionDeleteReq` arrives), 10 min after the multicast session ends, or after 120 min at the latest. New FUOTA sessions are rejected while the reboot is pending.
+- **FW-07 (status)** `fuota.c` `LmHandlerSend()`: LoRaMac-node reports fragments *lost on the way* as `MissingFrag`, even when redundancy recovered them; ChirpStack marks the device failed for any non-zero value. After a verified update the answer now reports `MissingFrag = 0`.
+- **FW-08** `fuota.c` / `lorawan.c`: boot self-test window raised from 120 s to 15 min, and while it is pending periodic uplinks are forced confirmed and sent at least every 60 s.
+- **FW-09** `lorawan.c`: heartbeat and diagnostic uplinks now wait while `fuota_is_busy()` (fragments arriving or patch being applied), like periodic telemetry.
+- **FW-10** `version.txt` (now `1.1.0`) sets the app version; bump it for every release. Diagnostics have a 6th part `{"t":"v","v":"1.1.0","e":"<8 hex>"}` (version + ELF SHA-256 prefix, unique per build). It is sent automatically once after every firmware change (e.g. after FUOTA) and on every status request; the ELF id is stored in NVS (`lora_cfg/fw_id`) once acknowledged.
+- **FW-11** `patches/loramac-node/`: full diff of the 17 locally changed files against upstream v4.7.0 (verified with `git apply --check`) and a README explaining each change.
+- **FW-12** `.gitignore` added (`build/`, `managed_components/`, `sdkconfig.old`). Still to do once the team agrees: `git rm -r --cached build managed_components sdkconfig.old` and commit (teammates' local copies are deleted on their next pull; both regenerate on build).
+- **FW-14** `lorawan.c` (ABP only): uplink counter saved every 32 frames and skipped forward 32 on boot (never reused); downlink counter saved at once for frames with data or MAC commands, every 16 frames for empty ACKs.
+- **FW-15** `soft-se.c` printed the 16-byte LoRaWAN key on every MIC at INFO level, and `LoRaMacCrypto.c` dumped MIC inputs. Both reduced to `ESP_LOGV` without key material. Treat keys from any captured logs as exposed (see FW-04).
 
 ---
 
@@ -298,8 +312,8 @@ Local changes in third-party code:
    - Fragment size 50 B (fits DR2).
    - Redundancy ≈ 10–20% (≤ 200 fragments).
 4. Watch the serial log: lines tagged `FUOTA` decode every step; `Fragment progress n/total` appears every 100 fragments.
-5. Success is `Verified delta image; rebooting into ota_X`, followed after boot by `Boot self-test passed; rollback cancelled`. The boot self-test needs a confirmed uplink to be acknowledged within 120 s; otherwise the device rolls back.
-6. Expect the ChirpStack status step to show failed until FW-07 is fixed. Use the boot log or a version uplink as the source of truth.
+5. Success is `Verified delta image in ota_X; boot partition set`, then `FUOTA reboot in 5 s: FragSessionStatusAns transmitted` (or `... multicast session ended`, or the 120 min cap), then `Rebooting into the new firmware`. After boot: `Boot self-test passed; rollback cancelled`. The boot self-test needs one confirmed uplink acknowledged within 15 min (the device sends a confirmed uplink every 60 s until then); otherwise it rolls back.
+6. With FW-07 fixed the device answers ChirpStack's `FragSessionStatusReq` before rebooting, so the deployment should complete. If BlockAckDelay is large (answer delay up to 2^(BlockAckDelay+4) s) the 10 min post-session wait may expire first; keep BlockAckDelay small.
 
 `tools/fuota/mcast_manual_test.py` can build port-200/201/202 payloads for manual multicast tests.
 

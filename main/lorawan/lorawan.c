@@ -37,6 +37,7 @@
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "esp_app_desc.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 
@@ -71,36 +72,27 @@ const char *lorawan_status_to_string(LoRaMacStatus_t status);
  * ══════════════════════════════════════════════════════════════ */
 #define LORAWAN_DEFAULT_USE_OTAA 1
 
-// static uint32_t LoRaDevAddr = 0x00dd71ca;
-static uint32_t LoRaDevAddr = 0x00d58333;
+static uint32_t LoRaDevAddr = 0x00dd71ca;
 
 static uint8_t LoRaNwkSKey[] = {
     0x5a,0xe4,0x7b,0xd1,0x5e,0xcb,0xac,0x40,
     0x63,0xf6,0xc4,0x46,0x58,0x96,0xd0,0x75
-    // 0x51,0x73,0x6f,0xfe,0x4e,0x77,0x04,0x05,
-    // 0xa1,0x2c,0x4c,0x49,0x63,0xc4,0x8d,0x9e
 };
 
 static uint8_t LoRaAppSKey[] = {
-    // 0xe3,0xd5,0x0e,0x6f,0xd7,0xdb,0x35,0xef,
-    // 0xdc,0x55,0x11,0xee,0x31,0x35,0xdd,0xe7
-    0xb6,0x21,0x09,0x4d,0x72,0xcc,0x65,0x5c,
-    0xf7,0x38,0x10,0x7d,0x69,0xcd,0x18,0x2f
+    0xe3,0xd5,0x0e,0x6f,0xd7,0xdb,0x35,0xef,
+    0xdc,0x55,0x11,0xee,0x31,0x35,0xdd,0xe7
 };
 
 static uint8_t LoRaDevEui[] = {
-    // 0x8a,0xd7,0x9a,0xf0,0x72,0x54,0xc6,0xc6
-    0xc7,0xb5,0x35,0x7d,0x73,0x0f,0x28,0x52
+    0x8a,0xd7,0x9a,0xf0,0x72,0x54,0xc6,0xc6
 };
 
-// static uint8_t LoRaJoinEui[] = {0x8a,0xd7,0x9a,0xf0,0x72,0x54,0xc6,0xc6};
-static uint8_t LoRaJoinEui[] = {0xc7,0xb5,0x35,0x7d,0x73,0x0f,0x28,0x52};
+static uint8_t LoRaJoinEui[] = {0x8a,0xd7,0x9a,0xf0,0x72,0x54,0xc6,0xc6};
 
 static uint8_t LoRaAppKey[] = {
-    // 0xd6,0x3b,0x80,0x83,0x6e,0x99,0x81,0xd3,
-    // 0xb9,0xb6,0x09,0x67,0xca,0x1d,0xd4,0x2d
-    0x5e, 0xd5, 0xe4, 0xdd, 0x97, 0x1d, 0x03, 0x1a,
-    0xbd, 0xff, 0x7c, 0x0d, 0x81, 0xd4, 0x62, 0x5a
+    0xd6,0x3b,0x80,0x83,0x6e,0x99,0x81,0xd3,
+    0xb9,0xb6,0x09,0x67,0xca,0x1d,0xd4,0x2d
 };
 
 #define LORAWAN_CFG_MAGIC             0x4C574347UL
@@ -118,6 +110,10 @@ static uint8_t LoRaAppKey[] = {
 #define LORAWAN_HEALTH_KEY            "health"
 #define LORAWAN_PROVISIONING_PORT     3U
 #define LORAWAN_PROVISIONING_VERSION  1U
+#define LORAWAN_BOOT_TEST_UPLINK_INTERVAL_MS 60000UL
+/* Diagnostic report parts; the last one carries the firmware identity. */
+#define LORAWAN_DIAGNOSTIC_PARTS      6U
+#define LORAWAN_FW_ID_KEY             "fw_id"
 #define LORAWAN_HEARTBEAT_INTERVAL_MS (60UL * 60UL * 1000UL)
 #define LORAWAN_HEARTBEAT_TIMEOUT_MS  (2UL * 60UL * 1000UL)
 #define LORAWAN_HEARTBEAT_RETRY_MS    (5UL * 60UL * 1000UL)
@@ -657,6 +653,17 @@ static uint32_t lorawan_load_frame_counter(const char *key, uint32_t default_val
     return val;
 }
 
+/* ABP only. Writing NVS on every frame wears the flash (an uplink and an ACK
+ * every minute). The uplink counter is saved every LORAWAN_FCNT_UP_SAVE_STEP
+ * frames and skipped forward by the same step on boot, so a counter value is
+ * never reused. The downlink counter is saved at once for any frame carrying
+ * data or MAC commands (no command can be replayed after a reboot) and every
+ * LORAWAN_FCNT_DOWN_SAVE_STEP frames for empty ACKs. */
+#define LORAWAN_FCNT_UP_SAVE_STEP   32U
+#define LORAWAN_FCNT_DOWN_SAVE_STEP 16U
+static uint32_t g_fcnt_up_saved;
+static uint32_t g_fcnt_down_saved;
+
 static void lorawan_save_frame_counter(const char *key, uint32_t value) {
     nvs_handle_t h;
     esp_err_t err = nvs_open(LORAWAN_NVS_NAMESPACE, NVS_READWRITE, &h);
@@ -957,6 +964,37 @@ static bool lorawan_config_load(void) {
     nvs_close(handle);
     lorawan_credentials_apply(&g_lorawan_credentials);
     return true;
+}
+
+/* Firmware identity = app version (version.txt) + first 8 hex digits of the
+ * ELF SHA-256. The hash differs between any two builds, even when someone
+ * forgets to bump version.txt. */
+static char g_fw_elf_id[9];
+
+static const char *lorawan_fw_elf_id(void) {
+    if (g_fw_elf_id[0] == '\0') {
+        esp_app_get_elf_sha256(g_fw_elf_id, sizeof(g_fw_elf_id));
+    }
+    return g_fw_elf_id;
+}
+
+/* True when this image has not yet reported itself over LoRaWAN. */
+static bool lorawan_fw_id_changed(void) {
+    nvs_handle_t handle;
+    char stored[sizeof(g_fw_elf_id)] = {0};
+    size_t length = sizeof(stored);
+    if (nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return true;
+    esp_err_t err = nvs_get_str(handle, LORAWAN_FW_ID_KEY, stored, &length);
+    nvs_close(handle);
+    return err != ESP_OK || strcmp(stored, lorawan_fw_elf_id()) != 0;
+}
+
+static void lorawan_fw_id_store(void) {
+    nvs_handle_t handle;
+    if (nvs_open(LORAWAN_CFG_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK) return;
+    if (nvs_set_str(handle, LORAWAN_FW_ID_KEY, lorawan_fw_elf_id()) == ESP_OK)
+        nvs_commit(handle);
+    nvs_close(handle);
 }
 
 static bool lorawan_health_store(void) {
@@ -1528,8 +1566,11 @@ static void LoRaWAN_McpsConfirm(McpsConfirm_t *c) {
              c->Status, c->Datarate, c->AckReceived, c->NbTrans);
 
     LoRaWANUplinkCounter = c->UpLinkCounter + 1;
-    if (!g_lorawan_config.use_otaa)
+    if (!g_lorawan_config.use_otaa &&
+        LoRaWANUplinkCounter - g_fcnt_up_saved >= LORAWAN_FCNT_UP_SAVE_STEP) {
         lorawan_save_frame_counter(LORAWAN_NVS_FCNT_UP, LoRaWANUplinkCounter);
+        g_fcnt_up_saved = LoRaWANUplinkCounter;
+    }
 
     uint32_t now = lorawan_get_current_time_ms();
     lorawan_tx_kind_t tx_kind = g_current_tx_kind;
@@ -1544,10 +1585,11 @@ static void LoRaWAN_McpsConfirm(McpsConfirm_t *c) {
         g_uplink_failure_active = false;
         g_uplink_failure_started_ms = 0;
         if (tx_kind == LORAWAN_TX_DIAGNOSTIC) {
-            if (g_diagnostic_part < 5) {
+            if (g_diagnostic_part < LORAWAN_DIAGNOSTIC_PARTS) {
                 g_diagnostic_part++;
                 g_diagnostics_due = true;
             } else {
+                lorawan_fw_id_store();  /* version reached the server */
                 g_diagnostic_part = 1;
                 g_diagnostic_report_pending = false;
                 g_health_state.report_pending = 0;
@@ -1590,8 +1632,13 @@ static void LoRaWAN_McpsIndication(McpsIndication_t *ind) {
      * unicast frames may update the device's downlink counter. */
     if (!ind->Multicast) {
         LoRaWANDownlinkCounter = ind->DownLinkCounter;
-        if (!g_lorawan_config.use_otaa)
+        bool carries_data = ind->Port != 0 || ind->BufferSize > 0;
+        if (!g_lorawan_config.use_otaa &&
+            (carries_data ||
+             ind->DownLinkCounter - g_fcnt_down_saved >= LORAWAN_FCNT_DOWN_SAVE_STEP)) {
             lorawan_save_frame_counter(LORAWAN_NVS_FCNT_DOWN, ind->DownLinkCounter);
+            g_fcnt_down_saved = ind->DownLinkCounter;
+        }
     }
 
     bool fuota_fragment = fuota_is_data_fragment(ind->Port, ind->Buffer,
@@ -2401,6 +2448,11 @@ static uint8_t lorawan_build_diagnostic(uint8_t *buffer, size_t capacity,
                           (unsigned long)(g_lorawan_config.uplink_frequencies[5] / 1000U),
                           (unsigned long)(g_lorawan_config.uplink_frequencies[6] / 1000U),
                           (unsigned long)(g_lorawan_config.uplink_frequencies[7] / 1000U));
+    } else if (part == 6) {
+        const esp_app_desc_t *app = esp_app_get_description();
+        length = snprintf((char *)buffer, capacity,
+                          "{\"t\":\"v\",\"v\":\"%.16s\",\"e\":\"%s\"}",
+                          app->version, lorawan_fw_elf_id());
     } else {
         return 0;
     }
@@ -2555,6 +2607,14 @@ void lorawan_task(void *pvParameters) {
         g_diagnostics_due = true;
         g_diagnostic_report_pending = true;
     }
+    /* New firmware (e.g. after FUOTA): send one diagnostic report so the
+     * server learns the running version. Recovery sends its own report. */
+    if (!g_boot_recovery_pending && lorawan_fw_id_changed()) {
+        ESP_LOGI(TAG_LORA, "Firmware %s (elf %s) not reported yet; queueing diagnostics",
+                 esp_app_get_description()->version, lorawan_fw_elf_id());
+        g_diagnostic_part = 1;
+        g_diagnostics_due = true;
+    }
 
     /* ── Hard-reset SX1262 ── */
     gpio_reset_pin(RADIO_RESET);
@@ -2656,9 +2716,19 @@ void lorawan_task(void *pvParameters) {
         status = LoRaMacMibSetRequestConfirm(&mib);
         if (status != LORAMAC_STATUS_OK) ESP_LOGE(TAG_LORA, "Failed to set ABP LoRaWAN version");
 
-        LoRaWANUplinkCounter = lorawan_load_frame_counter(LORAWAN_NVS_FCNT_UP, 0);
+        /* The saved uplink counter may be up to one save step behind the
+         * last frame sent; skip ahead so no counter is reused, and persist
+         * the new starting point at once. */
+        uint32_t saved_uplink_counter =
+            lorawan_load_frame_counter(LORAWAN_NVS_FCNT_UP, UINT32_MAX);
+        LoRaWANUplinkCounter = (saved_uplink_counter == UINT32_MAX)
+            ? 0 : saved_uplink_counter + LORAWAN_FCNT_UP_SAVE_STEP;
+        lorawan_save_frame_counter(LORAWAN_NVS_FCNT_UP, LoRaWANUplinkCounter);
+        g_fcnt_up_saved = LoRaWANUplinkCounter;
         uint32_t saved_downlink_counter =
             lorawan_load_frame_counter(LORAWAN_NVS_FCNT_DOWN, UINT32_MAX);
+        g_fcnt_down_saved = (saved_downlink_counter == UINT32_MAX)
+            ? 0 : saved_downlink_counter;
         LoRaWANDownlinkCounter = (saved_downlink_counter == UINT32_MAX)
             ? 0 : saved_downlink_counter;
 
@@ -3001,8 +3071,11 @@ void lorawan_task(void *pvParameters) {
             } /* end if (since_q && since_r) */
         } /* end drain ACK queue */
 
+        /* Heartbeat/diagnostics wait while FUOTA fragments are arriving: a
+         * device uplink there collides with the gateway's multicast TX. */
         if (g_reset_phase == LORAWAN_RESET_IDLE &&
             !g_recovery_reset_requested &&
+            !fuota_is_busy() &&
             lorawan_ready && !LoRaWANTxInProgress && !LoRaMacIsBusy() &&
             lorawan_cmd_queue_count == 0) {
             if (g_heartbeat_due) {
@@ -3057,6 +3130,13 @@ void lorawan_task(void *pvParameters) {
         }
 
         /* ── Periodic telemetry uplink ── */
+        /* After a FUOTA update the new image must get one confirmed uplink
+         * ACKed or it rolls back, so uplink at least once a minute until then. */
+        bool boot_test_pending = fuota_boot_test_pending();
+        uint32_t uplink_interval_ms = g_lorawan_config.uplink_interval_ms;
+        if (boot_test_pending && uplink_interval_ms > LORAWAN_BOOT_TEST_UPLINK_INTERVAL_MS)
+            uplink_interval_ms = LORAWAN_BOOT_TEST_UPLINK_INTERVAL_MS;
+
         switch (LoRaWANAppState) {
         case LORAWAN_STATE_IDLE:
             /* Throttled skip-reason log: at most once every 10s */
@@ -3066,16 +3146,15 @@ void lorawan_task(void *pvParameters) {
                     if (LoRaWANTxInProgress) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: TX in progress");
                         s_last_skip_log = now;
-                    } else if (fuota_is_session_active()) {
+                    } else if (fuota_is_busy()) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: FUOTA session active");
                         s_last_skip_log = now;
                     } else if (lorawan_cmd_queue_count > 0) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: ACK queue=%u", (unsigned)lorawan_cmd_queue_count);
                         s_last_skip_log = now;
-                    } else if ((now - LoRaWANLastUplinkTime) <
-                               g_lorawan_config.uplink_interval_ms) {
+                    } else if ((now - LoRaWANLastUplinkTime) < uplink_interval_ms) {
                         ESP_LOGI(TAG_LORA, "Uplink skip: wait %lums",
-                                 (unsigned long)(g_lorawan_config.uplink_interval_ms -
+                                 (unsigned long)(uplink_interval_ms -
                                                  (now - LoRaWANLastUplinkTime)));
                         s_last_skip_log = now;
                     }
@@ -3084,12 +3163,11 @@ void lorawan_task(void *pvParameters) {
 
             if (g_reset_phase == LORAWAN_RESET_IDLE &&
                 !g_recovery_reset_requested &&
-                !fuota_is_session_active() &&
+                !fuota_is_busy() &&
                 !LoRaWANTxInProgress && !LoRaMacIsBusy() &&
                 lorawan_cmd_queue_count == 0 &&
                 !g_heartbeat_due && !g_diagnostics_due &&
-                (now - LoRaWANLastUplinkTime) >=
-                    g_lorawan_config.uplink_interval_ms) {
+                (now - LoRaWANLastUplinkTime) >= uplink_interval_ms) {
 
                 /* Gateway time sync piggyback */
                 bool need_ts = false;
@@ -3112,7 +3190,8 @@ void lorawan_task(void *pvParameters) {
                 }
 
                 int plen = lorawan_build_binary_payload(LoRaWANDataBuffer, LORAWAN_MAX_PAYLOAD_SIZE);
-                bool conf = g_gateway_time_sync_requested ? true : LORAWAN_USE_CONFIRMED;
+                bool conf = (g_gateway_time_sync_requested || boot_test_pending)
+                                ? true : LORAWAN_USE_CONFIRMED;
 
                 LoRaMacStatus_t tx = lorawan_send_uplink(LoRaWANDataBuffer, plen,
                                       LORAWAN_APP_PORT, conf, LORAWAN_TX_NORMAL);
