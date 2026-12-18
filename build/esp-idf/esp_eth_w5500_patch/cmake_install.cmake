@@ -1,4 +1,4 @@
-# Install script for directory: F:/EIE Projects/SmartWell/New folder (2)/components/esp_eth_w5500_patch
+# Install script for directory: F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/components/esp_eth_w5500_patch
 
 # Set the install prefix
 if(NOT DEFINED CMAKE_INSTALL_PREFIX)
@@ -40,6 +40,6 @@ endif()
 string(REPLACE ";" "\n" CMAKE_INSTALL_MANIFEST_CONTENT
        "${CMAKE_INSTALL_MANIFEST_FILES}")
 if(CMAKE_INSTALL_LOCAL_ONLY)
-  file(WRITE "F:/EIE Projects/SmartWell/New folder (2)/build/esp-idf/esp_eth_w5500_patch/install_local_manifest.txt"
+  file(WRITE "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/esp-idf/esp_eth_w5500_patch/install_local_manifest.txt"
      "${CMAKE_INSTALL_MANIFEST_CONTENT}")
 endif()

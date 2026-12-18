@@ -548,7 +548,7 @@ rule C_STATIC_LIBRARY_LINKER____idf_main_
 # Rule for re-running cmake.
 
 rule RERUN_CMAKE
-  command = C:\Espressif\tools\cmake\4.0.3\bin\cmake.exe --regenerate-during-build -SE:\.espressifdirectory\v6.0.1\esp-idf\components\bootloader\subproject -B"F:\EIE Projects\SmartWell\New folder (2)\build\bootloader"
+  command = C:\Espressif\tools\cmake\4.0.3\bin\cmake.exe --regenerate-during-build -SE:\.espressifdirectory\v6.0.1\esp-idf\components\bootloader\subproject -B"F:\EIE Projects\SmartWell\Smart_Well_OTAA_OTAA_Firmware\build\bootloader"
   description = Re-running CMake...
   generator = 1
 

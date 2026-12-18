@@ -18,6 +18,7 @@
 #include "drivers/spi_diag.h"
 #include "drivers/ds18b20.h"
 #include "fuota/fuota.h"
+#include "nvs_secure/nvs_secure.h"
 
 #include <math.h>
 #include <string.h>
@@ -219,12 +220,8 @@ void app_main(void) {
     simple_led_init();
 
     /* ── NVS ── */
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
+    /* Encrypted (HMAC) when CONFIG_NVS_ENCRYPTION is set; migrates plaintext data. */
+    ESP_ERROR_CHECK(nvs_secure_storage_init());
 
     ESP_ERROR_CHECK(fuota_boot_guard_init());
 

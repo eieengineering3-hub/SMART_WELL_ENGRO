@@ -39,13 +39,13 @@ endif()
 
 if(NOT CMAKE_INSTALL_LOCAL_ONLY)
   # Include the install script for the subdirectory.
-  include("F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/esp-idf/cmake_install.cmake")
+  include("F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/esp-idf/cmake_install.cmake")
 endif()
 
 string(REPLACE ";" "\n" CMAKE_INSTALL_MANIFEST_CONTENT
        "${CMAKE_INSTALL_MANIFEST_FILES}")
 if(CMAKE_INSTALL_LOCAL_ONLY)
-  file(WRITE "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/install_local_manifest.txt"
+  file(WRITE "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/install_local_manifest.txt"
      "${CMAKE_INSTALL_MANIFEST_CONTENT}")
 endif()
 if(CMAKE_INSTALL_COMPONENT)
@@ -61,6 +61,6 @@ else()
 endif()
 
 if(NOT CMAKE_INSTALL_LOCAL_ONLY)
-  file(WRITE "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/${CMAKE_INSTALL_MANIFEST}"
+  file(WRITE "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/${CMAKE_INSTALL_MANIFEST}"
      "${CMAKE_INSTALL_MANIFEST_CONTENT}")
 endif()

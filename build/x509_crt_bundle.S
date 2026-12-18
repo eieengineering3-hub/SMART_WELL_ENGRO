@@ -1,4 +1,4 @@
-/* * Data converted from F:/EIE Projects/SmartWell/New folder (2)/build/esp-idf/mbedtls/x509_crt_bundle
+/* * Data converted from F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/esp-idf/mbedtls/x509_crt_bundle
  */
 .data
 #if !defined (__APPLE__) && !defined (__linux__)

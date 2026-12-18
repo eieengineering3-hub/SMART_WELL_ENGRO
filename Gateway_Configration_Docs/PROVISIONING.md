@@ -27,8 +27,18 @@ firmware-required FPort 3. Queue acceptance does not prove delivery, so verify
 each command's FPort 2 `cfgResult` in ChirpStack. A partly queued transaction
 is saved as pending and must be aborted before starting another configuration.
 
-Credential fields are intentionally not offered because the current firmware
-rejects credential writes while NVS encryption is disabled. The supplied PDF's
+**Set LoRaWAN credentials** sends DevEUI, JoinEUI, AppKey, DevAddr, NwkSKey and
+AppSKey in one BEGIN → SET… → COMMIT transaction. Enter hex exactly as
+ChirpStack shows it (MSB first); the GUI converts DevAddr to the little-endian
+order the firmware expects. Leave a field blank to keep the device's current
+value. Credentials are never written to the settings JSON, and AppKey, NwkSKey
+and AppSKey are hidden in the preview and in `downlink_commands.log`.
+
+The device accepts credentials only once its NVS is encrypted (HMAC scheme);
+otherwise cfgResult is 4. A successful commit returns cfgResult 6. Before
+sending **Request safe reboot**, create or update the device in ChirpStack with
+the new DevEUI and AppKey. If the DevEUI changed, put the new DevEUI in
+"Device DevEUI" afterwards to reach the device. The supplied PDF's
 RX2 frequency differs from the current firmware validator: the GUI uses
 923200000 Hz / DR2, which the current source accepts. Verify the network-server
 and regulatory channel plan before deploying radio changes.

@@ -56,6 +56,22 @@ ONE_OFF_ACTIONS = {
     "Request diagnostics": 0x07,
     "Abort pending transaction": 0x04,
 }
+CREDENTIAL_ACTION = "Set LoRaWAN credentials"
+# (field key, label, parameter ID, byte length, secret). Values are entered as
+# hex exactly as ChirpStack displays them (MSB first).
+CREDENTIAL_FIELDS = (
+    ("dev_eui", "DevEUI", 0x30, 8, False),
+    ("join_eui", "JoinEUI / AppEUI", 0x31, 8, False),
+    ("app_key", "AppKey", 0x32, 16, True),
+    ("dev_addr", "DevAddr", 0x33, 4, False),
+    ("nwk_s_key", "NwkSKey", 0x34, 16, True),
+    ("app_s_key", "AppSKey", 0x35, 16, True),
+)
+CREDENTIAL_NAMES = {field[2]: field[1] for field in CREDENTIAL_FIELDS}
+CREDENTIAL_LENGTHS = {field[2]: field[3] for field in CREDENTIAL_FIELDS}
+SECRET_PARAMETER_IDS = frozenset(field[2] for field in CREDENTIAL_FIELDS if field[4])
+DEV_ADDR_PARAMETER_ID = 0x33
+
 ACTION_NAMES = {
     0x01: "BEGIN",
     0x02: "SET",
@@ -165,10 +181,16 @@ def encode_parameter(parameter_id, value):
         return b"".join(frequency.to_bytes(4, "little") for frequency in channels)
     if parameter_id == 0x21:
         return RX2_FREQUENCY_HZ.to_bytes(4, "little") + bytes((RX2_DATA_RATE,))
-    raise ValueError(
-        "Unsupported parameter. Credential writes are disabled because the "
-        "current firmware has NVS encryption disabled."
-    )
+    if parameter_id in CREDENTIAL_LENGTHS:
+        name = CREDENTIAL_NAMES[parameter_id]
+        raw = parse_hex(value, name, CREDENTIAL_LENGTHS[parameter_id])
+        if not any(raw):
+            raise ValueError("{} must not be all zeros.".format(name))
+        if parameter_id == DEV_ADDR_PARAMETER_ID:
+            # Entered as displayed (MSB first); the firmware reads a little-endian u32.
+            return raw[::-1]
+        return raw
+    raise ValueError("Unsupported parameter 0x{:02X}.".format(parameter_id))
 
 
 def build_set_frame(transaction_id, parameter_id, value):
@@ -193,6 +215,36 @@ def build_configuration_frames(transaction_id, parameter_id, value):
         build_set_frame(transaction_id, parameter_id, value),
         build_command_frame(0x03, transaction_id),
     )
+
+
+def build_credential_frames(transaction_id, values):
+    """Build BEGIN, one SET per non-blank credential, COMMIT in one transaction.
+
+    ``values`` maps credential parameter IDs to hex text. Blank values are
+    skipped: BEGIN stages the device's active credentials, so they are kept.
+    """
+    sets = [
+        build_set_frame(transaction_id, parameter_id, text)
+        for _key, _label, parameter_id, _length, _secret in CREDENTIAL_FIELDS
+        for text in (values.get(parameter_id, ""),)
+        if text is not None and str(text).strip()
+    ]
+    if not sets:
+        raise ValueError("Enter at least one credential value.")
+    return (
+        (build_command_frame(0x01, transaction_id),)
+        + tuple(sets)
+        + (build_command_frame(0x03, transaction_id),)
+    )
+
+
+def format_frame_for_display(frame):
+    """Hex for previews and logs, with AppKey/NwkSKey/AppSKey values hidden."""
+    if len(frame) >= 6 and frame[1] == 0x02 and frame[4] in SECRET_PARAMETER_IDS:
+        return "{} <{} {} bytes hidden>".format(
+            frame[:6].hex(" ").upper(), CREDENTIAL_NAMES[frame[4]], len(frame) - 6
+        )
+    return frame.hex(" ").upper()
 
 
 def _dpapi_transform(data, protect):
@@ -288,15 +340,25 @@ def unprotect_api_token(encoded_token):
     return _dpapi_transform(encrypted, protect=False).decode("utf-8")
 
 
-def _parse_dev_eui(text):
-    normalized = text.strip().replace(":", "").replace("-", "").replace(" ", "")
-    if len(normalized) != 16:
-        raise ValueError("DevEUI must contain exactly 16 hexadecimal characters.")
+def parse_hex(text, name, length):
+    """Parse hex text (spaces, ':' , '-' and a 0x prefix allowed) of exact length."""
+    normalized = str(text).strip()
+    if normalized.lower().startswith("0x"):
+        normalized = normalized[2:]
+    for separator in (":", "-", " ", ","):
+        normalized = normalized.replace(separator, "")
+    if len(normalized) != length * 2:
+        raise ValueError(
+            "{} must contain exactly {} hexadecimal characters.".format(name, length * 2)
+        )
     try:
-        bytes.fromhex(normalized)
+        return bytes.fromhex(normalized)
     except ValueError:
-        raise ValueError("DevEUI must contain only hexadecimal characters.") from None
-    return normalized.lower()
+        raise ValueError("{} must contain only hexadecimal characters.".format(name)) from None
+
+
+def _parse_dev_eui(text):
+    return parse_hex(text, "DevEUI", 8).hex()
 
 
 def _make_logger():
@@ -314,6 +376,10 @@ def _make_logger():
     return logger
 
 
+def _is_configuration_action(action):
+    return action in PARAMETER_ACTIONS or action == CREDENTIAL_ACTION
+
+
 class ChirpStackDownlinkApp:
     def __init__(self, root):
         self.root = root
@@ -322,7 +388,7 @@ class ChirpStackDownlinkApp:
         self.settings_error = None
         self._load_settings()
         self.root.title("SmartWell ChirpStack Downlink Tool")
-        self.root.minsize(760, 600)
+        self.root.minsize(760, 680)
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(0, weight=1)
 
@@ -341,6 +407,14 @@ class ChirpStackDownlinkApp:
         self.busy = False
         self.save_after_id = None
         self.action_value_vars = {}
+        # Credentials live only in memory: never saved to settings or the log.
+        self.credential_vars = {
+            key: tk.StringVar() for key, _label, _pid, _length, _secret in CREDENTIAL_FIELDS
+        }
+        for variable in self.credential_vars.values():
+            variable.trace_add("write", self._refresh_preview)
+        self.show_keys_var = tk.BooleanVar(value=False)
+        self.secret_entries = []
 
         self._build_ui()
         self._bind_setting_changes()
@@ -367,7 +441,7 @@ class ChirpStackDownlinkApp:
             if pending_id is not None:
                 _validate_transaction_id(pending_id)
             if self.settings.get("action") not in (
-                set(PARAMETER_ACTIONS) | set(ONE_OFF_ACTIONS)
+                set(PARAMETER_ACTIONS) | set(ONE_OFF_ACTIONS) | {CREDENTIAL_ACTION}
             ):
                 raise ValueError("Saved action is not supported.")
             if not isinstance(self.settings.get("values", {}), dict):
@@ -445,7 +519,9 @@ class ChirpStackDownlinkApp:
         action_frame = ttk.LabelFrame(main, text="Command", padding=10)
         action_frame.grid(row=2, column=0, sticky="nsew")
         action_frame.columnconfigure(1, weight=1)
-        action_names = tuple(PARAMETER_ACTIONS) + tuple(ONE_OFF_ACTIONS)
+        action_names = (
+            tuple(PARAMETER_ACTIONS) + (CREDENTIAL_ACTION,) + tuple(ONE_OFF_ACTIONS)
+        )
         self.action_combo = ttk.Combobox(
             action_frame,
             textvariable=self.action_var,
@@ -457,7 +533,7 @@ class ChirpStackDownlinkApp:
         self.action_combo.bind("<<ComboboxSelected>>", self._on_action_changed)
         self.value_area = ttk.Frame(action_frame)
         self.value_area.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 8))
-        self.preview = tk.Text(action_frame, height=6, width=78, wrap="none", state="disabled")
+        self.preview = tk.Text(action_frame, height=8, width=78, wrap="none", state="disabled")
         self.preview.grid(row=2, column=0, columnspan=2, sticky="nsew")
         action_frame.rowconfigure(2, weight=1)
 
@@ -559,6 +635,8 @@ class ChirpStackDownlinkApp:
                     self.value_area,
                     text="923200000 Hz / DR2 (firmware accepted value)",
                 ).grid(row=0, column=1, sticky="w", padx=(8, 0))
+        elif action == CREDENTIAL_ACTION:
+            self._build_credential_fields()
         elif action == "Reply to heartbeat":
             self._add_decimal_field(
                 "Heartbeat sequence (s)",
@@ -581,6 +659,65 @@ class ChirpStackDownlinkApp:
                 ),
             ).grid(row=0, column=0, sticky="w")
         self._refresh_preview()
+
+    def _build_credential_fields(self):
+        self.secret_entries = []
+        hints = {
+            8: "16 hex characters",
+            16: "32 hex characters",
+            4: "8 hex characters, as shown in ChirpStack",
+        }
+        for row, (key, label, _pid, length, secret) in enumerate(CREDENTIAL_FIELDS):
+            ttk.Label(self.value_area, text=label).grid(
+                row=row, column=0, sticky="w", pady=(0, 4)
+            )
+            entry = ttk.Entry(
+                self.value_area,
+                textvariable=self.credential_vars[key],
+                width=40,
+                show="" if not secret or self.show_keys_var.get() else "*",
+            )
+            entry.grid(row=row, column=1, sticky="w", padx=(8, 0), pady=(0, 4))
+            if secret:
+                self.secret_entries.append(entry)
+            ttk.Label(self.value_area, text=hints[length]).grid(
+                row=row, column=2, sticky="w", padx=(8, 0), pady=(0, 4)
+            )
+        row = len(CREDENTIAL_FIELDS)
+        ttk.Checkbutton(
+            self.value_area,
+            text="Show keys",
+            variable=self.show_keys_var,
+            command=self._toggle_key_visibility,
+        ).grid(row=row, column=1, sticky="w")
+        ttk.Button(
+            self.value_area, text="Clear", command=self._clear_credentials
+        ).grid(row=row, column=2, sticky="w", padx=(8, 0))
+        ttk.Label(
+            self.value_area,
+            text=(
+                "Leave a field blank to keep the device's current value. Hex MSB first, "
+                "as ChirpStack shows it. Not saved to disk. Applied after reboot: wait "
+                "for cfgResult 6, then send Request safe reboot."
+            ),
+            wraplength=640,
+            foreground="#555555",
+        ).grid(row=row + 1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+    def _toggle_key_visibility(self):
+        show = "" if self.show_keys_var.get() else "*"
+        for entry in self.secret_entries:
+            entry.configure(show=show)
+
+    def _clear_credentials(self):
+        for variable in self.credential_vars.values():
+            variable.set("")
+
+    def _credential_values(self):
+        return {
+            pid: self.credential_vars[key].get()
+            for key, _label, pid, _length, _secret in CREDENTIAL_FIELDS
+        }
 
     def _saved_action_value(self, action, default):
         previous_variable = self.action_value_vars.get(action)
@@ -608,6 +745,9 @@ class ChirpStackDownlinkApp:
             )
             transaction_id = parse_decimal_id(self.next_id_var.get())
             return build_configuration_frames(transaction_id, parameter_id, value)
+        if action == CREDENTIAL_ACTION:
+            transaction_id = parse_decimal_id(self.next_id_var.get())
+            return build_credential_frames(transaction_id, self._credential_values())
         if action == "Reply to heartbeat":
             sequence = parse_decimal_id(
                 self.action_value_vars.get(action, tk.StringVar()).get(),
@@ -628,7 +768,7 @@ class ChirpStackDownlinkApp:
         try:
             frames = self._selected_frames()
             text = "\n".join(
-                "{}. {}".format(index + 1, frame.hex(" ").upper())
+                "{}. {}".format(index + 1, format_frame_for_display(frame))
                 for index, frame in enumerate(frames)
             )
         except (ValueError, KeyError):
@@ -655,8 +795,11 @@ class ChirpStackDownlinkApp:
             messagebox.showerror("Invalid command details", str(exc), parent=self.root)
             return
 
+        if action == CREDENTIAL_ACTION and not self._confirm_credential_change(dev_eui):
+            return
+
         pending = self.settings.get("pending_transaction_id")
-        is_configuration = action in PARAMETER_ACTIONS
+        is_configuration = _is_configuration_action(action)
         if pending is not None and action != "Abort pending transaction":
             messagebox.showerror(
                 "Transaction needs attention",
@@ -754,7 +897,7 @@ class ChirpStackDownlinkApp:
                         len(frames),
                         f_port,
                         transaction_id,
-                        payload.hex(" ").upper(),
+                        format_frame_for_display(payload),
                         response.id,
                     )
                     self.root.after(
@@ -797,6 +940,35 @@ class ChirpStackDownlinkApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _confirm_credential_change(self, target_dev_eui):
+        values = self._credential_values()
+        changed = [
+            label
+            for _key, label, pid, _length, _secret in CREDENTIAL_FIELDS
+            if str(values.get(pid, "")).strip()
+        ]
+        new_dev_eui = str(values.get(0x30, "")).strip()
+        note = ""
+        if new_dev_eui:
+            new_dev_eui = parse_hex(new_dev_eui, "DevEUI", 8).hex()
+            if new_dev_eui != target_dev_eui:
+                note = (
+                    "\n\nThe DevEUI changes from {} to {}. After the reboot the "
+                    "device joins as {}; that device must already exist in "
+                    "ChirpStack with the matching AppKey.".format(
+                        target_dev_eui, new_dev_eui, new_dev_eui
+                    )
+                )
+        return messagebox.askyesno(
+            "Change LoRaWAN credentials?",
+            "Send {} to device {}?{}\n\nWrong keys leave the device unable to "
+            "join until it is re-flashed or reprovisioned. Continue?".format(
+                ", ".join(changed), target_dev_eui, note
+            ),
+            icon="warning",
+            parent=self.root,
+        )
+
     def _reserve_next_id(self, transaction_id):
         self.settings["next_transaction_id"] = increment_transaction_id(transaction_id)
         self.next_id_var.set(str(self.settings["next_transaction_id"]))
@@ -829,6 +1001,24 @@ class ChirpStackDownlinkApp:
         )
         self._update_id_display()
         self._refresh_preview()
+        if action == CREDENTIAL_ACTION:
+            self.status_var.set(
+                "Credentials queued ({}). Wait for cfgResult 6 on FPort 2, make sure "
+                "ChirpStack has the new device/keys, then send Request safe "
+                "reboot.".format(", ".join("queue {}".format(item) for item in queue_ids))
+            )
+            messagebox.showinfo(
+                "Credentials queued",
+                "{} frame(s) queued on FPort {}.\n\nNext steps:\n"
+                "1. Check the FPort 2 cfgResult: 6 means staged, reboot required; "
+                "4 means the device's NVS is not encrypted yet.\n"
+                "2. Make sure ChirpStack has a device with the new DevEUI/AppKey.\n"
+                "3. Send 'Request safe reboot'.\n"
+                "4. If you changed the DevEUI, update 'Device DevEUI' above to "
+                "reach the device afterwards.".format(len(queue_ids), PROVISIONING_FPORT),
+                parent=self.root,
+            )
+            return
         self.status_var.set(
             "{} queued successfully ({}). Verify delivery and FPort 2 application "
             "results in ChirpStack.".format(
@@ -856,7 +1046,7 @@ class ChirpStackDownlinkApp:
             transaction_id,
             error,
         )
-        if action in PARAMETER_ACTIONS:
+        if _is_configuration_action(action):
             note = (
                 " Partial transaction state is saved; abort transaction {} before "
                 "trying another configuration.".format(transaction_id)

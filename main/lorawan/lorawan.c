@@ -20,6 +20,7 @@
 #include "drivers/spi_diag.h"
 #include "fuota/fuota.h"
 #include "fuota/fuota_trace.h"
+#include "nvs_secure/nvs_secure.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -1404,6 +1405,11 @@ static uint8_t lorawan_config_set_parameter(uint8_t parameter_id,
     case PARAM_NWK_S_KEY:
     case PARAM_APP_S_KEY:
 #if LORAWAN_CREDENTIAL_STORAGE_ENABLED
+        /* Built with encryption, but NVS may still be plaintext this boot
+         * (migration deferred while an OTA image is pending verification). */
+        if (!nvs_secure_storage_is_encrypted()) {
+            return PROVISION_RESULT_SECURE_STORAGE_REQUIRED;
+        }
         if ((parameter_id == PARAM_DEV_EUI || parameter_id == PARAM_JOIN_EUI) &&
             length == 8) {
             uint8_t *target = (parameter_id == PARAM_DEV_EUI)

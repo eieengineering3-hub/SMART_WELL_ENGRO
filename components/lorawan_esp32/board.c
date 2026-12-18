@@ -54,12 +54,9 @@ void BoardInitPeriph( void )
 
 void BoardInitMcu( void )
 {
-    // Initialize NVS for storing context
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
+    // NVS is initialised once by app_main (nvs_secure_storage_init) before the
+    // LoRaWAN task starts. Do not call nvs_flash_init() here: with NVS
+    // encryption it would burn the HMAC eFuse key while a migration is deferred.
 
     // Initialize board peripherals
     BoardInitPeriph();

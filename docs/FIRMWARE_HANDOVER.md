@@ -179,7 +179,7 @@ Even with FW-02 fixed, any future bad time source (or a `DeviceTimeAns` before s
 **Location:** `main/lorawan/lorawan.c` lines ~70–105: `LoRaAppKey`, `LoRaNwkSKey`, `LoRaAppSKey`, DevEUI and JoinEUI (current values plus older commented-out ones).
 
 - The keys are in git history and on the remote.
-- `CONFIG_NVS_ENCRYPTION` is off, so `LORAWAN_CREDENTIAL_STORAGE_ENABLED = 0`: credential provisioning over port 3 is refused with `SECURE_STORAGE_REQUIRED`, and every device shares the compiled-in keys.
+- `CONFIG_NVS_ENCRYPTION` is now on (HMAC scheme, eFuse KEY5), so credentials can be provisioned over port 3 into encrypted NVS. Devices that have not been provisioned still share the compiled-in keys.
 - `CONFIG_FLASH_ENCRYPTION_ENABLED` and `CONFIG_SECURE_BOOT` are off, so anyone with physical access can read the keys out of flash.
 - Since GenAppKey = AppKey, the multicast keys used for FUOTA derive from this AppKey (see FW-05).
 

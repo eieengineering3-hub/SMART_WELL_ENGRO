@@ -26,6 +26,7 @@
 
 #include "fuota_trace.h"
 #include "patch_storage.h"
+#include "nvs_secure/nvs_secure.h"
 
 #define FUOTA_HEADER_SIZE          128U
 #define FUOTA_ANSWER_QUEUE_LEN     4U
@@ -470,6 +471,10 @@ static void boot_rollback_guard_task(void *arg)
         esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "Boot self-test passed; rollback cancelled");
+            if (nvs_secure_storage_migration_pending()) {
+                ESP_LOGW(TAG, "Image confirmed; NVS will be encrypted on the next "
+                              "reboot (send safe reboot to finish)");
+            }
             s_boot_test_pending = false;
             vTaskDelete(NULL);
             return;

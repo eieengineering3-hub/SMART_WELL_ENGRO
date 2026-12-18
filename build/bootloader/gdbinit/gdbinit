@@ -1,2 +1,2 @@
-source F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/gdbinit/symbols
-source F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/gdbinit/connect
+source F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/gdbinit/symbols
+source F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/gdbinit/connect

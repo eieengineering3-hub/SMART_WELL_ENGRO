@@ -17,4 +17,4 @@ set confirm off
 set confirm on
 
 # Load application symbols
-file F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/bootloader.elf
+file F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/bootloader.elf

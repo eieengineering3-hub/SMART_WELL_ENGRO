@@ -1,4 +1,4 @@
-# Install script for directory: F:/EIE Projects/SmartWell/New folder (2)/managed_components/espressif__mqtt
+# Install script for directory: F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/managed_components/espressif__mqtt
 
 # Set the install prefix
 if(NOT DEFINED CMAKE_INSTALL_PREFIX)
@@ -40,6 +40,6 @@ endif()
 string(REPLACE ";" "\n" CMAKE_INSTALL_MANIFEST_CONTENT
        "${CMAKE_INSTALL_MANIFEST_FILES}")
 if(CMAKE_INSTALL_LOCAL_ONLY)
-  file(WRITE "F:/EIE Projects/SmartWell/New folder (2)/build/esp-idf/espressif__mqtt/install_local_manifest.txt"
+  file(WRITE "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/esp-idf/espressif__mqtt/install_local_manifest.txt"
      "${CMAKE_INSTALL_MANIFEST_CONTENT}")
 endif()

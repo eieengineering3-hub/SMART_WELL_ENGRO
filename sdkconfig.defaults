@@ -14,3 +14,10 @@ CONFIG_SPIRAM_SPEED_40M=y
 CONFIG_SPIRAM_BOOT_INIT=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 CONFIG_SPIRAM_USE_MALLOC=y
+
+# NVS encryption: XTS keys derived by the HMAC peripheral from eFuse KEY5.
+# The key is generated and burned on the first boot of a confirmed image
+# (see main/nvs_secure). KEY0-KEY4 stay free for flash encryption / secure boot.
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y
+CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=5

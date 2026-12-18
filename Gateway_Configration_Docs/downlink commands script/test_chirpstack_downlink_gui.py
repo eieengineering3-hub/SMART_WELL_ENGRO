@@ -4,8 +4,10 @@ import unittest
 from chirpstack_downlink_gui import (
     build_command_frame,
     build_configuration_frames,
+    build_credential_frames,
     build_set_frame,
     encode_parameter,
+    format_frame_for_display,
     format_transaction_id,
     increment_transaction_id,
     parse_decimal_id,
@@ -39,7 +41,7 @@ class DownlinkFrameTests(unittest.TestCase):
             bytes.fromhex("01 02 12 34 21 05 00 EA 06 37 02"),
         )
 
-    def test_values_are_checked_and_credentials_are_not_sendable(self):
+    def test_values_are_checked(self):
         with self.assertRaises(ValueError):
             encode_parameter(0x10, "59")
         with self.assertRaises(ValueError):
@@ -52,6 +54,57 @@ class DownlinkFrameTests(unittest.TestCase):
             encode_parameter(0x20, "923500000,923400000,999999999,923700000,924200000,924400000,924600000,924800000")
         with self.assertRaises(ValueError):
             encode_parameter(0x20, "0,0,0,0,0,0,0,0")
+
+    def test_credentials_are_encoded_msb_first_and_dev_addr_little_endian(self):
+        self.assertEqual(
+            build_set_frame(4660, 0x30, "00-11-22-33-44-55-66-77"),
+            bytes.fromhex("01 02 12 34 30 08 00 11 22 33 44 55 66 77"),
+        )
+        self.assertEqual(
+            build_set_frame(4660, 0x32, "000102030405060708090A0B0C0D0E0F"),
+            bytes.fromhex("01 02 12 34 32 10 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F"),
+        )
+        self.assertEqual(
+            build_set_frame(4660, 0x33, "0x260B1234"),
+            bytes.fromhex("01 02 12 34 33 04 34 12 0B 26"),
+        )
+
+    def test_credential_values_are_validated(self):
+        with self.assertRaises(ValueError):
+            encode_parameter(0x32, "001122")
+        with self.assertRaises(ValueError):
+            encode_parameter(0x30, "00112233445566ZZ")
+        with self.assertRaises(ValueError):
+            encode_parameter(0x34, "00" * 16)
+        with self.assertRaises(ValueError):
+            encode_parameter(0x33, "00000000")
+
+    def test_credential_transaction_skips_blank_fields(self):
+        frames = build_credential_frames(
+            4660, {0x30: "0011223344556677", 0x32: " ", 0x33: "260B1234"}
+        )
+        self.assertEqual(
+            frames,
+            (
+                bytes.fromhex("01 01 12 34"),
+                bytes.fromhex("01 02 12 34 30 08 00 11 22 33 44 55 66 77"),
+                bytes.fromhex("01 02 12 34 33 04 34 12 0B 26"),
+                bytes.fromhex("01 03 12 34"),
+            ),
+        )
+        with self.assertRaises(ValueError):
+            build_credential_frames(4660, {0x30: "", 0x32: ""})
+
+    def test_secret_values_are_hidden_in_display(self):
+        key_frame = build_set_frame(4660, 0x32, "A1" * 16)
+        shown = format_frame_for_display(key_frame)
+        self.assertEqual(shown, "01 02 12 34 32 10 <AppKey 16 bytes hidden>")
+        self.assertNotIn("A1", shown)
+        eui_frame = build_set_frame(4660, 0x30, "0011223344556677")
+        self.assertEqual(
+            format_frame_for_display(eui_frame),
+            "01 02 12 34 30 08 00 11 22 33 44 55 66 77",
+        )
 
     def test_custom_eight_channel_selection_is_encoded_little_endian(self):
         payload = encode_parameter(

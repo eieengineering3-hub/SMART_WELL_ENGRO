@@ -6258,13 +6258,13 @@
                     }
                 ],
                 "depends_on": null,
-                "id": "application-configuration-thingsboard-mqtt-F:-EIE Projects-SmartWell-New folder (2)-main-Kconfig.projbuild-20",
+                "id": "application-configuration-thingsboard-mqtt-F:-EIE Projects-SmartWell-Smart_Well_OTAA_OTAA_Firmware-main-Kconfig.projbuild-20",
                 "title": "ThingsBoard MQTT",
                 "type": "menu"
             }
         ],
         "depends_on": null,
-        "id": "application-configuration-F:-EIE Projects-SmartWell-New folder (2)-main-Kconfig.projbuild-1",
+        "id": "application-configuration-F:-EIE Projects-SmartWell-Smart_Well_OTAA_OTAA_Firmware-main-Kconfig.projbuild-1",
         "title": "Application Configuration",
         "type": "menu"
     },
@@ -6343,7 +6343,7 @@
             }
         ],
         "depends_on": null,
-        "id": "network-F:-EIE Projects-SmartWell-New folder (2)-main-Kconfig.projbuild-42",
+        "id": "network-F:-EIE Projects-SmartWell-Smart_Well_OTAA_OTAA_Firmware-main-Kconfig.projbuild-42",
         "title": "Network",
         "type": "menu"
     },
@@ -33347,7 +33347,10 @@
                         "help": "eFuse block key ID storing the HMAC key for deriving the NVS encryption keys\n\nNote: The eFuse block key ID required by the HMAC scheme\n(CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC) is set using this config when the default\nNVS partition is initialized with nvs_flash_init(). The eFuse block key ID can\nalso be set at runtime by passing the appropriate value to the NVS security scheme\nregistration APIs.",
                         "id": "NVS_SEC_HMAC_EFUSE_KEY_ID",
                         "name": "NVS_SEC_HMAC_EFUSE_KEY_ID",
-                        "range": null,
+                        "range": [
+                            -1,
+                            5
+                        ],
                         "title": "eFuse key ID storing the HMAC key",
                         "type": "int"
                     }
@@ -36148,7 +36151,7 @@
                     }
                 ],
                 "depends_on": null,
-                "id": "component-config-cjson-F:-EIE Projects-SmartWell-New folder (2)-managed_components-espressif__cjson-Kconfig-1",
+                "id": "component-config-cjson-F:-EIE Projects-SmartWell-Smart_Well_OTAA_OTAA_Firmware-managed_components-espressif__cjson-Kconfig-1",
                 "title": "cJSON",
                 "type": "menu"
             },
@@ -36373,7 +36376,7 @@
                                 ],
                                 "depends_on": "MQTT_TASK_CORE_SELECTION_ENABLED",
                                 "help": null,
-                                "id": "component-config-esp-mqtt-configurations-enable-mqtt-task-core-selection-core-to-use--F:-EIE Projects-SmartWell-New folder (2)-managed_components-espressif__mqtt-Kconfig-146",
+                                "id": "component-config-esp-mqtt-configurations-enable-mqtt-task-core-selection-core-to-use--F:-EIE Projects-SmartWell-Smart_Well_OTAA_OTAA_Firmware-managed_components-espressif__mqtt-Kconfig-146",
                                 "name": "MQTT_TASK_CORE_SELECTION",
                                 "title": "Core to use ?",
                                 "type": "choice"
@@ -36429,7 +36432,7 @@
                     }
                 ],
                 "depends_on": null,
-                "id": "component-config-esp-mqtt-configurations-F:-EIE Projects-SmartWell-New folder (2)-managed_components-espressif__mqtt-Kconfig-1",
+                "id": "component-config-esp-mqtt-configurations-F:-EIE Projects-SmartWell-Smart_Well_OTAA_OTAA_Firmware-managed_components-espressif__mqtt-Kconfig-1",
                 "title": "ESP-MQTT Configurations",
                 "type": "menu"
             },

@@ -15,6 +15,7 @@ idf_component_register(
         "fuota/fuota.c"
         "fuota/patch_storage.c"
         "fuota/fuota_trace.c"
+        "nvs_secure/nvs_secure.c"
     INCLUDE_DIRS
         "."
         "led"
@@ -28,6 +29,7 @@ idf_component_register(
         "atm90e32"
         "drivers"
         "fuota"
+        "nvs_secure"
     REQUIRES
         esp_driver_gpio
         esp_driver_spi
@@ -41,6 +43,8 @@ idf_component_register(
         # esp_wifi
         esp_netif
         nvs_flash
+        efuse
+        esp_partition
         cjson
         mqtt
         esp_timer

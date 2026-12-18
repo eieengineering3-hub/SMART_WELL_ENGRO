@@ -60,8 +60,8 @@ diagnostic JSON.
 | `35` | AppSKey | 16 raw bytes |
 
 The exact command bytes, including credential frame templates, are in
-`GATEWAY_COMMAND_MANUAL.md`. Credential writes currently fail with result 4
-because NVS encryption is disabled.
+`GATEWAY_COMMAND_MANUAL.md`. Credential writes fail with result 4 until NVS
+is encrypted on the device (see "Security and credentials").
 
 ## Configuration and persistence flow
 
@@ -114,9 +114,28 @@ and diagnostic request do not need an open configuration transaction.
 
 Credential parameter IDs are DevEUI `30`, JoinEUI `31`, AppKey `32`, DevAddr
 `33`, NwkSKey `34`, and AppSKey `35`. `lorawan_config_set_parameter()` compiles
-credential storage support only when `CONFIG_NVS_ENCRYPTION` is enabled. The
-checked-in project `sdkconfig` currently has NVS encryption disabled, so the
-firmware returns result 4 before storing credential bytes.
+credential storage support only when `CONFIG_NVS_ENCRYPTION` is enabled, and
+at runtime refuses credentials (result 4) unless `nvs_secure_storage_is_encrypted()`.
+
+NVS encryption uses the HMAC scheme: the XTS keys are derived by the HMAC
+peripheral from a random key that `main/nvs_secure/nvs_secure.c` burns into
+eFuse KEY5 on first use (`CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=5`). Flash
+encryption is not required and is not enabled. Boot behaviour:
+
+- Existing plaintext NVS (older firmware) is copied to RAM, the partition is
+  erased, re-opened encrypted, and every entry is written back. DevNonce,
+  frame counters, and runtime config survive. Losing power during this
+  sub-second window loses NVS contents; reset the device's DevNonces in
+  ChirpStack if that happens.
+- While the running OTA image is pending verification, the migration is
+  deferred and NVS stays plaintext, so a rollback to older firmware still
+  works. It runs on the first reboot after the image is confirmed.
+- Burning the eFuse is permanent. Never downgrade a migrated device to
+  firmware built without NVS encryption: the old firmware cannot read
+  encrypted NVS and wipes it. If that happens anyway, the next encrypted
+  build detects the plaintext entries and migrates them again.
+- `components/lorawan_esp32/board.c` must not call `nvs_flash_init()`; NVS
+  is initialised only by `nvs_secure_storage_init()` in `app_main`.
 
 Do not enable credential provisioning in production until encrypted NVS is
 configured and validated on the target, including key protection and recovery
@@ -174,7 +193,8 @@ verification.
 
 ## Firmware-specific caveats
 
-1. **NVS encryption is off:** secret provisioning is unavailable in this build.
+1. **Flash encryption is off:** NVS is encrypted (HMAC scheme), but the
+   firmware image, including compiled-in default keys, is readable from flash.
 2. **Channels/RX2 are constrained:** only the documented three uplink
    frequencies and RX2 923.2 MHz / DR2 pass validation.
 3. **Class C:** firmware switches to Class C after successful OTAA join; verify
@@ -202,13 +222,15 @@ verification.
 | Downlink FPort dispatch | `LoRaWAN_McpsIndication()` in `main/lorawan/lorawan.c` |
 | Motor reset snapshot and safe recovery | `main/motor/motor.c` and `main/motor/motor.h` |
 | Build-time LoRaWAN defaults | `main/config.h` |
-| NVS encryption build setting | `sdkconfig` |
+| NVS encryption build setting | `sdkconfig`, `sdkconfig.defaults` |
+| NVS encryption boot/migration | `main/nvs_secure/nvs_secure.c` |
 
 ## Release and field-validation checklist
 
 - Confirm AS923 sub-band/channel and local regulatory requirements with the
   network operator before deployment.
-- Build with NVS encryption configured before enabling credential changes.
+- Confirm the boot log shows `NVS partition "nvs" is encrypted` before
+  sending credential changes.
 - Confirm ChirpStack's device profile region, Class C setting, and channel plan.
 - Test each opcode and each result code with a non-production device.
 - Test heartbeat application response separately from LoRaWAN MAC ACK.

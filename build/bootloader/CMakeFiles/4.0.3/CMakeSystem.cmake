@@ -3,7 +3,7 @@ set(CMAKE_HOST_SYSTEM_NAME "Windows")
 set(CMAKE_HOST_SYSTEM_VERSION "10.0.26200")
 set(CMAKE_HOST_SYSTEM_PROCESSOR "AMD64")
 
-include("F:/EIE Projects/SmartWell/New folder (2)/build/bootloader/toolchain/toolchain-esp32s3.cmake")
+include("F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader/toolchain/toolchain-esp32s3.cmake")
 
 set(CMAKE_SYSTEM "Generic")
 set(CMAKE_SYSTEM_NAME "Generic")

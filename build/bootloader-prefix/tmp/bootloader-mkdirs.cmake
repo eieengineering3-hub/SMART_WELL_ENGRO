@@ -10,18 +10,18 @@ if(NOT EXISTS "E:/.espressifdirectory/v6.0.1/esp-idf/components/bootloader/subpr
   file(MAKE_DIRECTORY "E:/.espressifdirectory/v6.0.1/esp-idf/components/bootloader/subproject")
 endif()
 file(MAKE_DIRECTORY
-  "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader"
-  "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix"
-  "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/tmp"
-  "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp"
-  "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src"
-  "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp"
+  "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader"
+  "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix"
+  "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix/tmp"
+  "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix/src/bootloader-stamp"
+  "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix/src"
+  "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix/src/bootloader-stamp"
 )
 
 set(configSubDirs )
 foreach(subDir IN LISTS configSubDirs)
-    file(MAKE_DIRECTORY "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp/${subDir}")
+    file(MAKE_DIRECTORY "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix/src/bootloader-stamp/${subDir}")
 endforeach()
 if(cfgdir)
-  file(MAKE_DIRECTORY "F:/EIE Projects/SmartWell/New folder (2)/build/bootloader-prefix/src/bootloader-stamp${cfgdir}") # cfgdir has leading slash
+  file(MAKE_DIRECTORY "F:/EIE Projects/SmartWell/Smart_Well_OTAA_OTAA_Firmware/build/bootloader-prefix/src/bootloader-stamp${cfgdir}") # cfgdir has leading slash
 endif()

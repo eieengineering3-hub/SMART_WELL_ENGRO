@@ -8,10 +8,13 @@ This manual describes the binary provisioning commands accepted by the SmartWell
 ESP32 LoRaWAN firmware. Commands are application payload bytes, not LoRaWAN MAC
 commands.
 
-**Current-build warning:** ESP-IDF NVS encryption is disabled in this project
-configuration. Credential writes (DevEUI, JoinEUI, AppKey, DevAddr, NwkSKey,
-AppSKey) are therefore rejected with result code 4. Do not send production
-secrets until encrypted NVS is enabled and verified in the firmware build.
+**Credential storage:** the firmware is built with HMAC-based NVS encryption
+(eFuse KEY5). Credential writes (DevEUI, JoinEUI, AppKey, DevAddr, NwkSKey,
+AppSKey) are accepted only once NVS is actually encrypted on the device. They
+are still rejected with result code 4 while the encryption migration is
+deferred: on the first boot of a FUOTA image, until the image passes its boot
+self-test and the device reboots once more (send opcode 05). Flash encryption
+is not enabled, so the firmware image itself remains readable from flash.
 
 The firmware currently accepts only this AS923 uplink channel plan:
 
@@ -127,8 +130,8 @@ mask is applied after reboot.
 
 Credential SET frame shapes are shown below for protocol completeness only.
 Replace each bracketed field with exactly the listed number of raw bytes. These
-are not sendable literal frames. Current firmware returns result 4 for each of
-these credential parameters because NVS encryption is disabled.
+are not sendable literal frames. The firmware returns result 4 for each of
+these credential parameters while NVS is not yet encrypted on the device.
 
 ```text
 DevEUI:   01 02 12 34 30 08 <8 DevEUI bytes>
@@ -266,8 +269,9 @@ reboot does not reset those counters.
 4. For radio changes, wait for result 6 and then send opcode 05 on FPort 3.
 5. For heartbeats, queue the exact response `01 06 <sequence-high>
    <sequence-low>` on FPort 3. Do not treat the LoRaWAN MAC ACK as a substitute.
-6. Never issue credential SET commands on the current build; they will fail
-   with result 4. Do not retry secrets repeatedly.
+6. Send credential SET commands only to a device whose NVS is encrypted. A
+   result 4 means the encryption migration is still pending: send opcode 05
+   once, then retry. Do not retry secrets repeatedly.
 7. Check the five diagnostic uplinks and gateway/network-server event logs
    before changing radio settings.
 
